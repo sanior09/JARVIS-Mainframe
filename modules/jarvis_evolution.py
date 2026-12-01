@@ -97,7 +97,7 @@ class FreeThinker:
         # 2. Fallback to Local Ollama with lightweight model and keep_alive: 0
         try:
             import requests
-            fast_model = os.getenv("OLLAMA_FAST_MODEL", "qwen:4b")
+            fast_model = os.getenv("OLLAMA_FAST_MODEL", "qwen2.5:3b")
             payload = {
                 "model": fast_model,
                 "messages": [
@@ -212,10 +212,19 @@ class EvolutionScheduler:
 
     def run_evolution_cycle(self):
         logger.info("[Evolution] Starting Free-thinking Brainstorm cycle...")
+        try:
+            import psutil
+            ram_pct = psutil.virtual_memory().percent
+            if ram_pct > 80.0:
+                logger.info(f"[Evolution] Skipping brainstorm cycle cleanly (System RAM at {ram_pct:.1f}% > 80%).")
+                return
+        except Exception:
+            pass
+
         target = FreeThinker.brainstorm_new_capability()
         
         if not target:
-            logger.error("[Evolution] Failed to brainstorm new capability.")
+            logger.warning("[Evolution] Brainstorm cycle produced no new capability (skipped or API unavailable).")
             return
         
         logger.info(f"[Evolution] Brainstormed new capability: {target.get('name', 'Unknown')}")

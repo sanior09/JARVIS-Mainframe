@@ -10,10 +10,14 @@
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
+const { AsyncLocalStorage } = require('async_hooks');
 const mineflayer = require('mineflayer');
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder');
 const { plugin: collectBlock } = require('mineflayer-collectblock');
 const { plugin: pvp } = require('mineflayer-pvp');
+const { createBrain } = require('./brain');
+const { createAdvancedSkills, detectOreRequest, parseCancelOreReply } = require('./advanced_skills');
+const { createConversationLogger } = require('./conversation_logger');
 
 const SKILLS_DIR = path.join(__dirname, 'skills');
 const MANIFEST_PATH = path.join(SKILLS_DIR, 'skills_manifest.json');
@@ -78,10 +82,105 @@ bot.loadPlugin(pathfinder);
 bot.loadPlugin(collectBlock);
 bot.loadPlugin(pvp);
 
+// Capture recent non-slash bot chat messages for voice bridge TTS replies & conversation logging.
+// Note: Mineflayer attaches bot.chat after 'inject_allowed'/'login', not immediately in createBot().
+const convLogger = createConversationLogger();
+const turnContextStorage = new AsyncLocalStorage();
+let nextTurnId = 0;
+let botChatSeq = 0;
+const recentBotChats = [];
+const chatEmitWaiters = new Set();
+let activeVoiceBackgroundCount = 0;
+
+function installBotChatWrapper() {
+    if (typeof bot.chat !== 'function' || bot.chat._jarvisWrapped) return;
+    const rawBotChat = bot.chat.bind(bot);
+    const wrappedChat = (msg) => {
+        const str = String(msg || '');
+        if (str && !str.startsWith('/')) {
+            botChatSeq += 1;
+            const turnId = turnContextStorage.getStore() || 0;
+            recentBotChats.push({ seq: botChatSeq, turnId, at: Date.now(), msg: str });
+            if (recentBotChats.length > 50) recentBotChats.shift();
+            convLogger.logAssistant({ text: str, seq: botChatSeq });
+            for (const notify of chatEmitWaiters) {
+                try { notify(botChatSeq, turnId); } catch (e) {}
+            }
+            if (chatEmitWaiters.size === 0 && activeVoiceBackgroundCount > 0) {
+                enqueueProactiveSpeech(str);
+            }
+        }
+        return rawBotChat(msg);
+    };
+    wrappedChat._jarvisWrapped = true;
+    bot.chat = wrappedChat;
+}
+bot.once('inject_allowed', installBotChatWrapper);
+bot.once('login', installBotChatWrapper);
+
+// Outbox for proactive brain speech so voice_ptt.py can speak unprompted messages out loud
+const proactiveSpeechQueue = [];
+function enqueueProactiveSpeech(msg) {
+    const clean = String(msg || '').trim();
+    if (!clean) return;
+    const prev = proactiveSpeechQueue[proactiveSpeechQueue.length - 1];
+    if (prev && prev.msg === clean && (Date.now() - prev.at) < 3000) return;
+    proactiveSpeechQueue.push({ at: Date.now(), msg: clean });
+    if (proactiveSpeechQueue.length > 8) proactiveSpeechQueue.shift();
+}
+
 let isGuarding = false;
 let isWorking = false;
 let guardInterval = null;
 let mcData = null;
+let brainStarted = false;
+let pendingOreOrder = null;
+
+const advancedSkills = createAdvancedSkills({
+    bot,
+    goals,
+    getMcData: () => mcData,
+    getStateFlags: () => ({ isGuarding, isWorking }),
+    setWorking: (flag) => { isWorking = !!flag; }
+});
+
+const brain = createBrain({
+    bot,
+    getBoss,
+    getHomeLocation,
+    getStateFlags: () => ({ isGuarding, isWorking }),
+    onProactiveSpeak: enqueueProactiveSpeech,
+    actions: {
+        follow: () => handleFollow(),
+        stop: () => handleStop(),
+        guard: () => handleGuard(),
+        eat: () => handleEatFood(),
+        sleep: () => handleSleep(),
+        wake: () => handleWake(),
+        chopWood: (text) => handleChopWood(text),
+        mineBlocks: (cat, text) => handleMineBlocks(cat, text),
+        equipArmor: () => handleEquipArmor(true),
+        equipWeapon: (tierOrKw) => handleEquipWeapon(tierOrKw),
+        placeTorch: () => handlePlaceTorch(),
+        depositChest: (filter, preferHome) => depositToNearestChest(filter, preferHome),
+        withdrawChest: (keyword, count) => withdrawFromNearestChest(keyword, count),
+        craft: (target, text) => handleCraftItem(target, text),
+        smelt: (text) => handleSmeltItems(text),
+        deliverItems: (filterType) => deliverItemsToBoss(filterType || 'all'),
+        setHome: (text) => handleSetHome(text),
+        teleportHome: () => handleTeleportHome(),
+        tpBoss: () => handleRecallToBoss(true),
+        farm: () => advancedSkills.farmCrops(),
+        huntFood: (target) => advancedSkills.huntFood(target),
+        breedAnimals: () => advancedSkills.breedAnimals(),
+        buildShelter: (text) => advancedSkills.buildShelter({ text }),
+        enchant: (target) => advancedSkills.enchantGear(target),
+        brew: (target) => advancedSkills.brewPotion(target),
+        trade: (target) => advancedSkills.tradeVillager(target),
+        statusReport: () => handleStatusReport(),
+        inventoryCheck: () => handleInventoryCheck()
+    }
+});
 
 function getBoss() {
     const targetBoss = process.env.MC_BOSS_NAME || '';
@@ -90,6 +189,7 @@ function getBoss() {
 }
 
 bot.on('spawn', () => {
+    installBotChatWrapper();
     mcData = require('minecraft-data')(bot.version);
     const defaultMove = new Movements(bot, mcData);
     defaultMove.allowSprinting = true;
@@ -128,6 +228,11 @@ bot.on('spawn', () => {
         bot.setControlState('jump', true);
         setTimeout(() => bot.setControlState('jump', false), 400);
     }, 1000);
+
+    if (!brainStarted) {
+        brainStarted = true;
+        brain.start();
+    }
 });
 
 bot.on('sleep', () => {
@@ -138,6 +243,7 @@ bot.on('sleep', () => {
 
 bot.on('wake', () => {
     bot.chat('อรุณสวัสดิ์ครับเจ้านาย! ชาร์จพลังงานเตาปฏิกรณ์ Arc Reactor เต็ม 100% แล้วครับ!');
+    brain.notifyEvent('morning_wake', 'เพิ่งตื่นนอนรับเช้าวันใหม่ในเกม');
 });
 
 bot.on('death', () => {
@@ -147,6 +253,7 @@ bot.on('death', () => {
             bot.respawn();
             setTimeout(() => {
                 handleFollow();
+                brain.notifyEvent('bot_respawned', 'เพิ่งฟื้นคืนชีพกลับมาหาเจ้านาย');
             }, 1000);
         } catch (e) {}
     }, 1200);
@@ -171,10 +278,38 @@ bot.on('health', async () => {
             isAutoEating = false;
         }
     }
+    if (bot.health < 10 && !bot.isSleeping) {
+        brain.triggerUrgent('low_health');
+    }
 });
+
+let lastRareOreTotals = null;
+function countRareItemsInInventory() {
+    const totals = { diamond: 0, emerald: 0, gold: 0, debris: 0 };
+    for (const it of bot.inventory.items()) {
+        const n = (it.name || '').toLowerCase();
+        if (n.includes('diamond') && !n.includes('ore')) totals.diamond += it.count;
+        else if (n.includes('emerald') && !n.includes('ore')) totals.emerald += it.count;
+        else if (n.includes('gold') && !n.includes('ore') && !n.includes('nugget')) totals.gold += it.count;
+        else if (n.includes('ancient_debris') || n.includes('netherite')) totals.debris += it.count;
+    }
+    return totals;
+}
 
 bot.on('playerCollect', (collector, collected) => {
     if (collector.username === bot.username) {
+        setTimeout(() => {
+            const cur = countRareItemsInInventory();
+            if (lastRareOreTotals) {
+                if (cur.diamond > lastRareOreTotals.diamond) {
+                    brain.notifyEvent('found_diamond', `เพิ่งเก็บเพชรได้เพิ่ม (รวมตอนนี้ ${cur.diamond} เม็ด)`);
+                } else if (cur.debris > lastRareOreTotals.debris || cur.emerald > lastRareOreTotals.emerald || cur.gold > lastRareOreTotals.gold) {
+                    brain.notifyEvent('found_rare_ore', 'เพิ่งเก็บแร่หายากหรือทองได้');
+                }
+            }
+            lastRareOreTotals = cur;
+        }, 250);
+
         // Only attempt auto-equip quietly if inventory actually has armor
         const hasArmor = bot.inventory.items().some(it => {
             const n = it.name.toLowerCase();
@@ -186,6 +321,27 @@ bot.on('playerCollect', (collector, collected) => {
                 handleEquipArmor(true).catch(() => {});
             }, 500);
         }
+    }
+});
+
+bot.on('entityHurt', (entity) => {
+    const boss = getBoss();
+    if (boss && boss.entity && entity && entity.id === boss.entity.id) {
+        brain.notifyEvent('boss_hurt', 'เจ้านายกำลังถูกโจมตีหรือได้รับบาดเจ็บ!');
+    }
+});
+
+bot.on('messagestr', (message) => {
+    const msg = String(message || '').trim();
+    if (!msg || msg.startsWith('<')) return;
+    const boss = getBoss();
+    const bossName = boss ? boss.username : '';
+    if (!bossName || !msg.includes(bossName)) return;
+
+    if (/(?:has made the advancement|has reached the goal|has completed the challenge)/i.test(msg)) {
+        brain.notifyEvent('boss_advancement', `ระบบเกมแจ้งว่า: ${msg}`);
+    } else if (/(?:was slain|was shot|fell from|tried to swim in lava|drowned|blew up|burnt to death|died|starved|suffocated)/i.test(msg)) {
+        brain.notifyEvent('boss_died', `ระบบเกมแจ้งว่า: ${msg}`);
     }
 });
 
@@ -292,10 +448,12 @@ function handleTeleportHome() {
 function handleStop() {
     isGuarding = false;
     isWorking = false;
+    pendingOreOrder = null;
     if (guardInterval) clearInterval(guardInterval);
     try { bot.stopDigging(); } catch (e) {}
     bot.pathfinder.setGoal(null);
     bot.pvp.stop();
+    brain.notifyUserStop();
     bot.chat("หยุดรอสแตนด์บายตรงนี้ครับ");
     return "Stopped";
 }
@@ -343,77 +501,79 @@ async function handleChopWood(text = '') {
     bot.chat(`รับทราบครับเจ้านาย! กำลังเริ่มออกไปตัดไม้ ${targetCount} ท่อน...`);
 
     isWorking = true;
-    let chopped = 0;
-    let attempts = 0;
-    const maxAttempts = targetCount * 3;
+    try {
+        let chopped = 0;
+        let attempts = 0;
+        const maxAttempts = targetCount * 3;
 
-    while (chopped < targetCount && attempts < maxAttempts) {
-        if (!isWorking) break;
-        attempts++;
-        const targetBlock = bot.findBlock({ matching: logIds, maxDistance: 32 });
-        if (!targetBlock) {
-            if (chopped === 0) {
-                bot.chat("ไม่พบต้นไม้ในระยะ 32 บล็อกครับเจ้านาย");
-                return "No trees found within 32 blocks";
-            }
-            break;
-        }
-
-        try {
-            const p = targetBlock.position;
-            await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2.5));
-
-            // Equip axe if available
-            const axe = bot.inventory.items().find(it => it.name.includes('_axe'));
-            if (axe) {
-                try { await bot.equip(axe, 'hand'); } catch (e) {}
-            }
-
-            await bot.lookAt(targetBlock.position.offset(0.5, 0.5, 0.5));
-            await bot.dig(targetBlock);
-            chopped++;
-            console.log(`[JARVIS] Chopped log ${chopped}/${targetCount} at ${targetBlock.position}`);
-
-            // Active dropped log entity pickup
-            try {
-                const dropItem = bot.nearestEntity(e => {
-                    return e && e.name === 'item' && e.position && e.position.distanceTo(p) < 4.0;
-                });
-                if (dropItem) {
-                    await bot.pathfinder.goto(new goals.GoalNear(dropItem.position.x, dropItem.position.y, dropItem.position.z, 0.5));
-                } else {
-                    await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 0.8));
+        while (chopped < targetCount && attempts < maxAttempts) {
+            if (!isWorking) break;
+            attempts++;
+            const targetBlock = bot.findBlock({ matching: logIds, maxDistance: 32 });
+            if (!targetBlock) {
+                if (chopped === 0) {
+                    bot.chat("ไม่พบต้นไม้ในระยะ 32 บล็อกครับเจ้านาย");
+                    return "No trees found within 32 blocks";
                 }
-            } catch (pickupErr) {}
-            await new Promise(r => setTimeout(r, 200));
-        } catch (err) {
-            console.error('[JARVIS] Dig log error:', err.message);
-            await new Promise(r => setTimeout(r, 300));
-        }
-    }
-
-    if (chopped > 0) {
-        if (text.includes('กล่อง') || text.includes('หีบ') || text.includes('chest')) {
-            const preferHome = text.includes('บ้าน') || text.includes('home');
-            if (preferHome) {
-                bot.chat(`ตัดไม้เสร็จเรียบร้อยแล้ว ${chopped} ท่อนครับ! กำลังนำกลับไปเก็บเข้ากล่องที่บ้าน`);
-            } else {
-                bot.chat(`ตัดไม้เสร็จเรียบร้อยแล้ว ${chopped} ท่อนครับ! กำลังนำไปเก็บเข้ากล่อง`);
+                break;
             }
-            setTimeout(() => {
-                depositToNearestChest('wood', preferHome);
-            }, 1200);
-        } else {
-            bot.chat(`ตัดไม้เสร็จเรียบร้อยแล้ว ${chopped} ท่อนครับ! กำลังนำไปส่งให้เจ้านาย`);
-            setTimeout(() => {
-                deliverItemsToBoss('wood');
-            }, 1200);
-        }
-    } else {
-        bot.chat("ไม่สามารถเข้าถึงต้นไม้ได้ครับเจ้านาย");
-    }
 
-    return `Chopped ${chopped} logs`;
+            try {
+                const p = targetBlock.position;
+                await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2.5));
+
+                // Equip axe if available
+                const axe = bot.inventory.items().find(it => it.name.includes('_axe'));
+                if (axe) {
+                    try { await bot.equip(axe, 'hand'); } catch (e) {}
+                }
+
+                await bot.lookAt(targetBlock.position.offset(0.5, 0.5, 0.5));
+                await bot.dig(targetBlock);
+                chopped++;
+                console.log(`[JARVIS] Chopped log ${chopped}/${targetCount} at ${targetBlock.position}`);
+
+                // Active dropped log entity pickup
+                try {
+                    const dropItem = bot.nearestEntity(e => {
+                        return e && e.name === 'item' && e.position && e.position.distanceTo(p) < 4.0;
+                    });
+                    if (dropItem) {
+                        await bot.pathfinder.goto(new goals.GoalNear(dropItem.position.x, dropItem.position.y, dropItem.position.z, 0.5));
+                    } else {
+                        await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 0.8));
+                    }
+                } catch (pickupErr) {}
+                await new Promise(r => setTimeout(r, 200));
+            } catch (err) {
+                console.error('[JARVIS] Dig log error:', err.message);
+                await new Promise(r => setTimeout(r, 300));
+            }
+        }
+
+        if (chopped > 0) {
+            if (text.includes('กล่อง') || text.includes('หีบ') || text.includes('chest')) {
+                const preferHome = text.includes('บ้าน') || text.includes('home');
+                if (preferHome) {
+                    bot.chat(`ตัดไม้เสร็จเรียบร้อยแล้ว ${chopped} ท่อนครับ! กำลังนำกลับไปเก็บเข้ากล่องที่บ้าน`);
+                } else {
+                    bot.chat(`ตัดไม้เสร็จเรียบร้อยแล้ว ${chopped} ท่อนครับ! กำลังนำไปเก็บเข้ากล่อง`);
+                }
+                await new Promise(r => setTimeout(r, 800));
+                await depositToNearestChest('wood', preferHome);
+            } else {
+                bot.chat(`ตัดไม้เสร็จเรียบร้อยแล้ว ${chopped} ท่อนครับ! กำลังนำไปส่งให้เจ้านาย`);
+                await new Promise(r => setTimeout(r, 800));
+                await deliverItemsToBoss('wood');
+            }
+        } else {
+            bot.chat("ไม่สามารถเข้าถึงต้นไม้ได้ครับเจ้านาย");
+        }
+
+        return `Chopped ${chopped} logs`;
+    } finally {
+        isWorking = false;
+    }
 }
 
 async function deliverItemsToBoss(filterType = 'all') {
@@ -503,13 +663,33 @@ async function deliverItemsToBoss(filterType = 'all') {
                    n.includes('carrot') || n.includes('potato');
         });
         label = 'อาหาร';
+    } else if (filterType.startsWith('weapons')) {
+        const tier = filterType.split(':')[1] || '';
+        toDrop = items.filter(it => {
+            const n = it.name.toLowerCase();
+            if (tier && !n.includes(`${tier}_`)) return false;
+            return n.includes('_sword') || n === 'bow' || n === 'crossbow' || n === 'trident' || n.includes('_axe') || n === 'shield';
+        });
+        label = tier === 'wooden' ? 'อาวุธไม้' : (tier === 'stone' ? 'อาวุธหิน' : 'อาวุธ');
+    } else if (filterType.startsWith('tools')) {
+        const tier = filterType.split(':')[1] || '';
+        toDrop = items.filter(it => {
+            const n = it.name.toLowerCase();
+            if (tier && !n.includes(`${tier}_`)) return false;
+            return n.includes('_pickaxe') || n.includes('_axe') || n.includes('_shovel') || n.includes('_hoe');
+        });
+        label = tier === 'wooden' ? 'อุปกรณ์ไม้' : 'อุปกรณ์';
     } else if (filterType === 'everything') {
         toDrop = items;
         label = 'ของทั้งหมดในตัวรวมอุปกรณ์';
     } else {
         // 'all': drop all gathered items, but KEEP weapons, tools, armor, and crafting table!
         toDrop = items.filter(it => !isToolOrWeaponOrArmor(it));
-        label = 'ของทั้งหมด';
+        label = 'ทรัพยากรที่เก็บได้ทั้งหมด';
+        if (toDrop.length === 0 && items.length > 0) {
+            bot.chat("ตอนนี้ไม่มีทรัพยากรอื่นในกระเป๋าครับ มีแค่อุปกรณ์และอาวุธติดตัว (หากต้องการให้ส่งอาวุธ/อุปกรณ์ ให้สั่ง 'ทิ้งอาวุธ' หรือ 'ทิ้งของทั้งหมดรวมอุปกรณ์' ได้ครับ)");
+            return "Only tools/weapons in inventory";
+        }
     }
 
     if (toDrop.length === 0) {
@@ -778,8 +958,16 @@ function handleGuard() {
             const targetMob = hostiles[0];
             bot.chat(`ตรวจพบศัตรู: ${targetMob.name || 'มอนสเตอร์'} เข้าสู่ระยะ! โจมตีทันที!`);
             
-            // Equip best weapon
-            const weapon = bot.inventory.items().find(i => i.name.includes('sword') || i.name.includes('axe'));
+            // Equip best weapon (always prefer swords over axes)
+            const tierScore = (name) => {
+                const tierOrder = ['netherite', 'diamond', 'iron', 'stone', 'golden', 'wooden'];
+                const tierIdx = tierOrder.findIndex(k => name.includes(k));
+                const typeBonus = name.includes('_sword') ? 100 : (name.includes('_axe') ? 0 : -50);
+                return typeBonus + (tierIdx >= 0 ? (10 - tierIdx) : 0);
+            };
+            const weapon = bot.inventory.items()
+                .filter(i => i.name.includes('_sword') || i.name.includes('_axe'))
+                .sort((a, b) => tierScore(b.name) - tierScore(a.name))[0];
             if (weapon) {
                 bot.equip(weapon, 'hand').catch(() => {});
             }
@@ -852,25 +1040,37 @@ async function handleMineBlocks(category = 'stone', text = '') {
     let targetCount = 3;
     const matchNum = text.match(/\d+/);
     if (matchNum) {
-        targetCount = Math.min(parseInt(matchNum[0]), 20);
+        targetCount = Math.max(1, Math.min(parseInt(matchNum[0], 10), 64));
     }
 
     let blockNames = [];
     let toolKeyword = '_pickaxe';
     let label = 'หิน';
 
+    const oreSpec = detectOreRequest(text);
+    const isOreCategory = category === 'ore' || /\b(?:ore|mining)\b/i.test(text) || text.includes('แร่') || Boolean(oreSpec);
+
     if (category === 'dirt' || text.includes('ดิน') || text.includes('ทราย')) {
         blockNames = ['dirt', 'grass_block', 'sand', 'gravel'];
         toolKeyword = '_shovel';
         label = 'ดิน/ทราย';
-    } else if (category === 'ore' || text.includes('แร่') || text.includes('ถ่าน') || text.includes('เหล็ก')) {
-        blockNames = ['coal_ore', 'deepslate_coal_ore', 'iron_ore', 'deepslate_iron_ore', 'copper_ore'];
-        toolKeyword = '_pickaxe';
-        label = 'แร่';
     } else if (category === 'cactus' || text.includes('กระบองเพชร') || text.includes('cactus')) {
         blockNames = ['cactus'];
         toolKeyword = '';
         label = 'กระบองเพชร';
+    } else if (isOreCategory && category !== 'stone') {
+        if (!oreSpec) {
+            pendingOreOrder = {
+                count: targetCount,
+                expiresAt: Date.now() + 90000
+            };
+            bot.chat(`รับทราบครับเจ้านาย จำนวน ${targetCount} ก้อน — ไม่ทราบว่าให้ผมไปขุดแร่อะไรดีครับ? (เช่น ถ่าน, เหล็ก, ทองแดง, ทอง, เพชร, เรดสโตน, ลาพิส, มรกต หรือบอกว่า "อะไรก็ได้" ครับ)`);
+            return `Pending ore clarification (count=${targetCount})`;
+        }
+        pendingOreOrder = null;
+        blockNames = oreSpec.blockNames;
+        toolKeyword = '_pickaxe';
+        label = oreSpec.key === 'any' ? 'แร่ (รวม)' : `แร่${oreSpec.label}`;
     } else {
         // Pure Stone and Cobblestone only (exclusively cobblestone, stone, deepslate)
         blockNames = ['stone', 'cobblestone', 'deepslate', 'cobbled_deepslate'];
@@ -902,130 +1102,132 @@ async function handleMineBlocks(category = 'stone', text = '') {
     bot.chat(`กำลังออกไป${actionVerb}${label}จำนวน ${targetCount} ${unit}ให้ครับเจ้านาย!`);
 
     isWorking = true;
-    let mined = 0;
-    const attemptedPositions = new Set();
+    try {
+        let mined = 0;
+        const attemptedPositions = new Set();
 
-    let attempts = 0;
-    const maxAttempts = targetCount * 3;
+        let attempts = 0;
+        const maxAttempts = targetCount * 3;
 
-    while (mined < targetCount && attempts < maxAttempts) {
-        if (!isWorking) break;
-        attempts++;
-        const currentY = bot.entity.position.y;
-        const botFloor = bot.entity.position.floored();
+        while (mined < targetCount && attempts < maxAttempts) {
+            if (!isWorking) break;
+            attempts++;
+            const currentY = bot.entity.position.y;
+            const botFloor = bot.entity.position.floored();
 
-        // Pass 1: Surface quarrying - look for exposed blocks at or near same elevation (±2 blocks)
-        let targetBlock = bot.findBlock({
-            matching: blockIds,
-            maxDistance: 32,
-            useExtraInfo: (block) => {
-                const key = `${block.position.x},${block.position.y},${block.position.z}`;
-                if (attemptedPositions.has(key)) return false;
-
-                // CRITICAL: Avoid digging straight down under feet (prevents digging into holes/wells)
-                if (block.position.x === botFloor.x && block.position.z === botFloor.z && block.position.y <= botFloor.y) {
-                    return false;
-                }
-
-                // Prevent digging into deep ravines or caves (keep within ±2 vertical blocks)
-                if (Math.abs(block.position.y - currentY) > 2) return false;
-
-                const up = bot.blockAt(block.position.offset(0, 1, 0));
-                const north = bot.blockAt(block.position.offset(0, 0, -1));
-                const south = bot.blockAt(block.position.offset(0, 0, 1));
-                const east = bot.blockAt(block.position.offset(1, 0, 0));
-                const west = bot.blockAt(block.position.offset(-1, 0, 0));
-                const adjacent = [up, north, south, east, west];
-                return adjacent.some(b => b && (b.name === 'air' || b.name === 'water'));
-            }
-        });
-
-        // Pass 2: Slightly wider vertical margin (±3 blocks) but never deep into holes
-        if (!targetBlock) {
-            targetBlock = bot.findBlock({
+            // Pass 1: Surface quarrying - look for exposed blocks at or near same elevation (±2 blocks)
+            let targetBlock = bot.findBlock({
                 matching: blockIds,
-                maxDistance: 24,
+                maxDistance: 32,
                 useExtraInfo: (block) => {
                     const key = `${block.position.x},${block.position.y},${block.position.z}`;
                     if (attemptedPositions.has(key)) return false;
+
+                    // CRITICAL: Avoid digging straight down under feet (prevents digging into holes/wells)
                     if (block.position.x === botFloor.x && block.position.z === botFloor.z && block.position.y <= botFloor.y) {
                         return false;
                     }
-                    if (Math.abs(block.position.y - currentY) > 3) return false;
-                    return true;
+
+                    // Prevent digging into deep ravines or caves (keep within ±2 vertical blocks)
+                    if (Math.abs(block.position.y - currentY) > 2) return false;
+
+                    const up = bot.blockAt(block.position.offset(0, 1, 0));
+                    const north = bot.blockAt(block.position.offset(0, 0, -1));
+                    const south = bot.blockAt(block.position.offset(0, 0, 1));
+                    const east = bot.blockAt(block.position.offset(1, 0, 0));
+                    const west = bot.blockAt(block.position.offset(-1, 0, 0));
+                    const adjacent = [up, north, south, east, west];
+                    return adjacent.some(b => b && (b.name === 'air' || b.name === 'water'));
                 }
             });
-        }
 
-        if (!targetBlock) {
-            if (mined === 0) {
-                bot.chat(`ไม่พบ${label}ในระยะ 32 บล็อกครับเจ้านาย`);
-                return `No ${label} found`;
-            }
-            break;
-        }
-
-        const p = targetBlock.position;
-        attemptedPositions.add(`${p.x},${p.y},${p.z}`);
-
-        try {
-            await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2.5));
-
-            const tool = bot.inventory.items().find(it => it.name.includes(toolKeyword));
-            if (tool) {
-                try { await bot.equip(tool, 'hand'); } catch (e) {}
-            }
-
-            await bot.lookAt(targetBlock.position.offset(0.5, 0.5, 0.5));
-            await bot.dig(targetBlock);
-            mined++;
-            console.log(`[JARVIS] Mined ${label} ${mined}/${targetCount} at ${p}`);
-
-            // Active dropped item entity pickup
-            try {
-                const dropItem = bot.nearestEntity(e => {
-                    return e && e.name === 'item' && e.position && e.position.distanceTo(p) < 4.0;
+            // Pass 2: Slightly wider vertical margin (±3 blocks) but never deep into holes
+            if (!targetBlock) {
+                targetBlock = bot.findBlock({
+                    matching: blockIds,
+                    maxDistance: 24,
+                    useExtraInfo: (block) => {
+                        const key = `${block.position.x},${block.position.y},${block.position.z}`;
+                        if (attemptedPositions.has(key)) return false;
+                        if (block.position.x === botFloor.x && block.position.z === botFloor.z && block.position.y <= botFloor.y) {
+                            return false;
+                        }
+                        if (Math.abs(block.position.y - currentY) > 3) return false;
+                        return true;
+                    }
                 });
-                if (dropItem) {
-                    await bot.pathfinder.goto(new goals.GoalNear(dropItem.position.x, dropItem.position.y, dropItem.position.z, 0.5));
-                } else {
-                    await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 0.8));
-                }
-            } catch (pickupErr) {}
-            await new Promise(r => setTimeout(r, 200));
-        } catch (err) {
-            console.error(`[JARVIS] Mine ${label} error at ${p}:`, err.message);
-            await new Promise(r => setTimeout(r, 300));
-        }
-    }
-
-    if (mined > 0) {
-        let deliveryFilter = 'stone';
-        if (category === 'dirt' || text.includes('ดิน') || text.includes('ทราย')) deliveryFilter = 'dirt';
-        else if (category === 'ore' || text.includes('แร่') || text.includes('ถ่าน') || text.includes('เหล็ก')) deliveryFilter = 'ore';
-        else if (category === 'cactus' || text.includes('กระบองเพชร') || text.includes('cactus')) deliveryFilter = 'cactus';
-
-        if (text.includes('กล่อง') || text.includes('หีบ') || text.includes('chest')) {
-            const preferHome = text.includes('บ้าน') || text.includes('home');
-            if (preferHome) {
-                bot.chat(`${actionVerb}${label}ได้ทั้งหมด ${mined} ${unit}เรียบร้อยแล้วครับ! กำลังนำกลับไปเก็บเข้ากล่องที่บ้าน`);
-            } else {
-                bot.chat(`${actionVerb}${label}ได้ทั้งหมด ${mined} ${unit}เรียบร้อยแล้วครับ! กำลังนำไปเก็บเข้ากล่อง`);
             }
-            setTimeout(() => {
-                depositToNearestChest(deliveryFilter, preferHome);
-            }, 1200);
-        } else {
-            bot.chat(`${actionVerb}${label}ได้ทั้งหมด ${mined} ${unit}เรียบร้อยแล้วครับ! กำลังนำไปส่งให้เจ้านาย`);
-            setTimeout(() => {
-                deliverItemsToBoss(deliveryFilter);
-            }, 1200);
-        }
-    } else {
-        bot.chat(`ไม่สามารถ${actionVerb}${label}ได้ครับ`);
-    }
 
-    return `Mined ${mined} ${label}`;
+            if (!targetBlock) {
+                if (mined === 0) {
+                    bot.chat(`ไม่พบ${label}ในระยะ 32 บล็อกครับเจ้านาย`);
+                    return `No ${label} found`;
+                }
+                break;
+            }
+
+            const p = targetBlock.position;
+            attemptedPositions.add(`${p.x},${p.y},${p.z}`);
+
+            try {
+                await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 2.5));
+
+                const tool = bot.inventory.items().find(it => it.name.includes(toolKeyword));
+                if (tool) {
+                    try { await bot.equip(tool, 'hand'); } catch (e) {}
+                }
+
+                await bot.lookAt(targetBlock.position.offset(0.5, 0.5, 0.5));
+                await bot.dig(targetBlock);
+                mined++;
+                console.log(`[JARVIS] Mined ${label} ${mined}/${targetCount} at ${p}`);
+
+                // Active dropped item entity pickup
+                try {
+                    const dropItem = bot.nearestEntity(e => {
+                        return e && e.name === 'item' && e.position && e.position.distanceTo(p) < 4.0;
+                    });
+                    if (dropItem) {
+                        await bot.pathfinder.goto(new goals.GoalNear(dropItem.position.x, dropItem.position.y, dropItem.position.z, 0.5));
+                    } else {
+                        await bot.pathfinder.goto(new goals.GoalNear(p.x, p.y, p.z, 0.8));
+                    }
+                } catch (pickupErr) {}
+                await new Promise(r => setTimeout(r, 200));
+            } catch (err) {
+                console.error(`[JARVIS] Mine ${label} error at ${p}:`, err.message);
+                await new Promise(r => setTimeout(r, 300));
+            }
+        }
+
+        if (mined > 0) {
+            let deliveryFilter = 'stone';
+            if (category === 'dirt' || text.includes('ดิน') || text.includes('ทราย')) deliveryFilter = 'dirt';
+            else if (category === 'ore' || text.includes('แร่') || text.includes('ถ่าน') || text.includes('เหล็ก')) deliveryFilter = 'ore';
+            else if (category === 'cactus' || text.includes('กระบองเพชร') || text.includes('cactus')) deliveryFilter = 'cactus';
+
+            if (text.includes('กล่อง') || text.includes('หีบ') || text.includes('chest')) {
+                const preferHome = text.includes('บ้าน') || text.includes('home');
+                if (preferHome) {
+                    bot.chat(`${actionVerb}${label}ได้ทั้งหมด ${mined} ${unit}เรียบร้อยแล้วครับ! กำลังนำกลับไปเก็บเข้ากล่องที่บ้าน`);
+                } else {
+                    bot.chat(`${actionVerb}${label}ได้ทั้งหมด ${mined} ${unit}เรียบร้อยแล้วครับ! กำลังนำไปเก็บเข้ากล่อง`);
+                }
+                await new Promise(r => setTimeout(r, 800));
+                await depositToNearestChest(deliveryFilter, preferHome);
+            } else {
+                bot.chat(`${actionVerb}${label}ได้ทั้งหมด ${mined} ${unit}เรียบร้อยแล้วครับ! กำลังนำไปส่งให้เจ้านาย`);
+                await new Promise(r => setTimeout(r, 800));
+                await deliverItemsToBoss(deliveryFilter);
+            }
+        } else {
+            bot.chat(`ไม่สามารถ${actionVerb}${label}ได้ครับ`);
+        }
+
+        return `Mined ${mined} ${label}`;
+    } finally {
+        isWorking = false;
+    }
 }
 
 async function deliverAllItemsToBoss() {
@@ -1197,7 +1399,15 @@ function handleLookAtBoss() {
 }
 
 async function handleEquipItem(keyword) {
-    const item = bot.inventory.items().find(it => it.name.toLowerCase().includes(keyword));
+    const kw = String(keyword || '').toLowerCase().trim();
+    const tierOrder = ['netherite', 'diamond', 'iron', 'stone', 'golden', 'wooden'];
+    const candidates = bot.inventory.items().filter(it => it.name.toLowerCase().includes(kw));
+    candidates.sort((a, b) => {
+        const ai = tierOrder.findIndex(t => a.name.toLowerCase().includes(t));
+        const bi = tierOrder.findIndex(t => b.name.toLowerCase().includes(t));
+        return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    });
+    const item = candidates[0];
     if (item) {
         try {
             await bot.equip(item, 'hand');
@@ -1211,6 +1421,48 @@ async function handleEquipItem(keyword) {
         bot.chat(`ไม่พบไอเทม ${keyword} ในกระเป๋าครับเจ้านาย`);
         return "Item not found";
     }
+}
+
+async function handleEquipWeapon(rawText = '') {
+    const t = String(rawText || '').toLowerCase();
+    let suffix = '_sword';
+    let label = 'ดาบ';
+    if (t.includes('ขวาน') || t.includes('axe')) {
+        suffix = '_axe';
+        label = 'ขวาน';
+    } else if (t.includes('ที่ขุด') || t.includes('พิกแอ็ก') || t.includes('pickaxe')) {
+        suffix = '_pickaxe';
+        label = 'ที่ขุด';
+    } else if (t.includes('พลั่ว') || t.includes('shovel')) {
+        suffix = '_shovel';
+        label = 'พลั่ว';
+    }
+    const tierPrefs = [
+        { k: 'netherite', match: /เนเธอไร|netherite/ },
+        { k: 'diamond', match: /เพชร|diamond/ },
+        { k: 'iron', match: /เหล็ก|iron/ },
+        { k: 'stone', match: /หิน|stone/ },
+        { k: 'wooden', match: /ไม้|wood/ },
+        { k: 'golden', match: /ทอง|gold/ }
+    ];
+    const requestedTier = tierPrefs.find(p => p.match.test(t));
+    const items = bot.inventory.items().filter(it => it.name.toLowerCase().includes(suffix));
+    if (requestedTier) {
+        const exact = items.find(it => it.name.toLowerCase().includes(requestedTier.k));
+        if (exact) {
+            return handleEquipItem(exact.name.toLowerCase());
+        }
+    }
+    if (items.length === 0 && suffix === '_sword') {
+        // Only fall back to axe if boss didn't forbid axe
+        if (!t.includes('อย่าใช้ขวาน') && !t.includes('ไม่เอาขวาน')) {
+            const anyAxe = bot.inventory.items().find(it => it.name.toLowerCase().includes('_axe'));
+            if (anyAxe) return handleEquipItem(anyAxe.name.toLowerCase());
+        }
+        bot.chat(`ไม่มี${label}อยู่ในกระเป๋าเลยครับเจ้านาย`);
+        return 'No sword in inventory';
+    }
+    return handleEquipItem(suffix);
 }
 
 async function handleEquipArmor(silent = false) {
@@ -1645,13 +1897,75 @@ function handleHelp() {
     bot.chat("4. คราฟของ: คราฟกล่อง [จำนวน] / คราฟไม้โอ๊ค / คราฟเตาเผา / คราฟที่ขุด");
     bot.chat("5. กล่อง & บ้าน: เก็บของในกล่อง / เอาหินใส่กล่องที่บ้าน / วาปกลับบ้าน / เซฟบ้าน");
     bot.chat("6. สู้ & สุขภาพ: คุ้มกัน / ถอย / นอน / ตื่น / กินข้าว / สวมเกราะ / ถือดาบ");
-    bot.chat("7. ข้อมูล: พิกัด / พิกัดบ้าน / สถานะ");
+    bot.chat("7. ข้อมูล & สมองกล: พิกัด / พิกัดบ้าน / สถานะ / เปิดสมอง / ปิดสมอง / สถานะสมอง");
     return "Help displayed";
 }
 
-function handleActionCommand(action, text = '') {
+function handleActionCommand(action, text = '', options = {}) {
     const act = (action || '').toLowerCase().trim();
-    const t = (text || '').toLowerCase().trim();
+    const cleanText = (text || '')
+        .replace(/(?:ออกกัญชาวิทย์|เดชาวิทย์|ประวิทย์|ประวิตร|อรรถวิทย์|ปัญจวิทย์|รัชวิทย์|จาร์วิท|จารวิส|จาวิส|จาวิท)/gi, 'จาร์วิส')
+        .replace(/^(?:สวิทช์|สวิตช์|สวิตซ์|switch)(?!ไฟ|เปิด|ปิด)\s*/i, 'จาร์วิส ')
+        .replace(/^(?:ชนิด)(?=(?:มี|ไป|ทำ|ช่วย|ตาม|เอา))/i, 'จาร์วิส ')
+        .replace(/ขุ่นไม้/g, 'ขุดไม้')
+        .replace(/ตลับ(?=\s*(?:เป็น|ดาบ|ขวาน|อุปกรณ์|ของ))/g, 'สลับ')
+        .replace(/ไอ้บิ๊ก/g, 'ที่ขุด')
+        .replace(/ขูด(?=(?:หิน|ดิน|ทราย|แร่|ถ่าน|เหล็ก|ทอง|เพชร|เรดสโตน|ลาพิส|มรกต))/g, 'ขุด')
+        .trim();
+    const t = cleanText.toLowerCase();
+
+    // Brain / Sub-Cortex Control (keep strict enough to avoid hijacking casual conversation)
+    if (t.includes('เปิดสมอง') || t.includes('โหมดอิสระ') || t === 'คิดเอง' || t === 'auto on' || t === 'brain on' || act === 'brain_on') {
+        return brain.setEnabled(true);
+    }
+    if (t.includes('ปิดสมอง') || t.includes('โหมดคำสั่ง') || t === 'หยุดคิด' || t === 'auto off' || t === 'brain off' || act === 'brain_off') {
+        return brain.setEnabled(false);
+    }
+    if (t.includes('สถานะสมอง') || t.includes('เช็คสมอง') || t === 'brain status' || act === 'brain_status') {
+        return brain.reportStatus();
+    }
+    if (t.includes('เงียบหน่อย') || t.includes('งดชวนคุย') || t.includes('ปิดชวนคุย') || t === 'talk off') {
+        return brain.setProactiveChat(false);
+    }
+    if (t.includes('ชวนคุยได้') || t.includes('เปิดชวนคุย') || t === 'talk on') {
+        return brain.setProactiveChat(true);
+    }
+
+    // Immediate emergency stop always stays instant unless clearly negated ("ไม่หยุด")
+    if (act === 'stop' || t === 'หยุด' || t === 'หยุดเลย' || t === 'รอตรงนี้' || /\bstop\b/.test(t) || (t === 'รอ' || t === 'wait')) {
+        return handleStop();
+    }
+
+    // Pending ore clarification follow-up (e.g., Boss previously asked "ขุดแร่ 20 อัน", now replies "เหล็ก" / "อะไรก็ได้" / "ยกเลิก")
+    if (!options.fromBrain && !act && pendingOreOrder) {
+        if (Date.now() > pendingOreOrder.expiresAt) {
+            pendingOreOrder = null;
+        } else if (parseCancelOreReply(t)) {
+            pendingOreOrder = null;
+            bot.chat("รับทราบครับเจ้านาย ยกเลิกคำสั่งขุดแร่แล้วครับ");
+            return "Cancelled pending ore order";
+        } else {
+            const followUpOre = detectOreRequest(t);
+            if (followUpOre) {
+                const overrideCountMatch = t.match(/\d+/);
+                const finalCount = overrideCountMatch
+                    ? Math.max(1, Math.min(parseInt(overrideCountMatch[0], 10), 64))
+                    : pendingOreOrder.count;
+                pendingOreOrder = null;
+                return handleMineBlocks('ore', `${followUpOre.key} ${finalCount}`);
+            }
+        }
+    }
+
+    // If raw conversational chat contains story/question markers (and wasn't already routed by brain),
+    // send straight to J.A.R.V.I.S. AI instead of tripping accidental substring matches!
+    const isCasualChatSignal = /(?:ยังไง|อย่างไร|คืออะไร|รู้จัก|แปลว่า|อธิบาย|วิธี|แบบไหน|เท่าไร|เท่าไหร่|ป่ะ|มั้ย|ไหม|หรอ|เหรอ|หรือยัง|หรือเปล่า|เมื่อกี้|เมื่อคืน|ช่วงนี้|ทำไม|กี่โมง|วันที่เท่า|เหนื่อย|อร่อย|สู้ๆ|จังเลย|สนุก|เบื่อ|ไม่เกี่ยว|โมเดล|run\s*ผ่าน|ได้แค่|ขอบคุณ)/.test(t);
+    if (!options.fromBrain && !act && cleanText && isCasualChatSignal) {
+        if (pendingOreOrder && /(?:ขอบคุณ|ไม่เป็นไร|พอแล้ว|ช่างเถอะ|ไม่เกี่ยว)/.test(t)) {
+            pendingOreOrder = null;
+        }
+        return brain.handleNaturalChat(options.username || 'Boss', cleanText);
+    }
 
     // 0. Home Base & Location Management (CRITICAL: Checked before general 'tp' so 'วาปกลับบ้าน' teleports to home!)
     const isHomeSave = t.includes('เซฟบ้าน') || t.includes('บันทึกบ้าน') || t.includes('จำบ้าน') || 
@@ -1682,14 +1996,17 @@ function handleActionCommand(action, text = '') {
     // If user says "วาปมา" / "วาร์ปมา" / "มาหาผม" / "มาหาฉัน" / "ขึ้นมา" / "tp" -> Teleport to Boss!
     if (act === 'tp' || t.includes('วาร์ปมา') || t.includes('วาปมา') || t.includes('ขึ้นมา') || 
         t.includes('มาหาผม') || t.includes('มาหาฉัน') || t.includes('มานี่') ||
-        t.includes('teleport') || t.includes('tp') || t === 'วาป' || t === 'วาร์ป') {
+        /\bteleport\b/.test(t) || /\btp\b/.test(t) || t === 'วาป' || t === 'วาร์ป') {
         return handleRecallToBoss(true);
     }
-    if (act === 'follow' || t.includes('ตามมา') || t.includes('come') || t.includes('follow') || 
-        t.includes('เดินๆ') || t.includes('กลับมา')) {
+    if (!act && /(?:ไม่ต้อง|อย่า|ไม่เอา).*(?:ตามมา|ตาม|มาหา)|ไม่ตามมา|ไม่ต้องตาม/.test(t)) {
+        return handleStop();
+    }
+    if (act === 'follow' || t.includes('ตามมา') || /\bcome\b/.test(t) || /\bfollow\b/.test(t) || 
+        t.includes('เดินๆ') || t === 'กลับมา') {
         return handleRecallToBoss(false);
     }
-    if (act === 'stop' || t.includes('หยุด') || t.includes('stop') || t.includes('wait') || t.includes('รอตรงนี้') || t.includes('รอ')) {
+    if (act === 'stop' || (!t.includes('ไม่หยุด') && (t.includes('หยุด') || /\bstop\b/.test(t) || /\bwait\b/.test(t))) || t.includes('รอตรงนี้')) {
         return handleStop();
     }
     if (act === 'jump' || t.includes('โดด') || t.includes('jump')) {
@@ -1709,17 +2026,23 @@ function handleActionCommand(action, text = '') {
     }
 
     // 2. Equipment & Gear
-    if (t.includes('สวมเกราะ') || t.includes('ใส่เกราะ') || t.includes('armor')) {
+    if (act === 'equip_armor' || t.includes('สวมเกราะ') || t.includes('ใส่เกราะ') || t.includes('armor')) {
         return handleEquipArmor();
     }
-    if (t.startsWith('ถือ ') || t.startsWith('ถือ')) {
+    const wantsWeaponSwitch = (
+        act === 'equip_weapon' ||
+        act === 'equip_sword' ||
+        /(?:สลับ|เปลี่ยน|หยิบ|ใช้|ถือ).*(?:ดาบ|ขวาน|ที่ขุด|พิกแอ็ก|พลั่ว|sword|axe|pickaxe)/.test(t) ||
+        t.startsWith('ถือ')
+    ) && !t.includes('โยน') && !t.includes('ทิ้ง') && !t.includes('ส่ง') && !t.includes('คราฟ') && !/\bcraft\b/.test(t);
+    if (wantsWeaponSwitch) {
+        if (act === 'equip_weapon' || act === 'equip_sword' || /(?:ดาบ|ขวาน|ที่ขุด|พิกแอ็ก|พลั่ว|sword|axe|pickaxe)/.test(t)) {
+            return handleEquipWeapon(t);
+        }
         const itemKeyword = t.replace('ถือ', '').trim();
         if (itemKeyword) {
             let kw = itemKeyword;
-            if (kw.includes('ดาบ')) kw = 'sword';
-            else if (kw.includes('ขวาน')) kw = 'axe';
-            else if (kw.includes('พลั่ว')) kw = 'shovel';
-            else if (kw.includes('หิน')) kw = 'stone';
+            if (kw.includes('หิน')) kw = 'stone';
             else if (kw.includes('ไม้')) kw = 'log';
             else if (kw.includes('เตียง')) kw = 'bed';
             return handleEquipItem(kw);
@@ -1756,8 +2079,9 @@ function handleActionCommand(action, text = '') {
         return depositToNearestChest(filter, preferHome);
     }
 
-    // 5. Crafting (CRITICAL: Checked before Drop/Give so "เอาไม้ในกล่องเเล้วคราฟ..." crafts!)
-    if (t.includes('คราฟ') || t.includes('craft')) {
+    // 5. Crafting (CRITICAL: Checked before Drop/Give so "เอาไม้ในกล่องเเล้วคราฟ..." crafts, and skip questions like "คราฟยังไง"!)
+    // Use word boundary \bcraft\b so "Minecraft" never trips crafting!
+    if ((t.includes('คราฟ') || /\bcraft(?:ing)?\b/.test(t)) && !/(?:ยังไง|อย่างไร|คืออะไร|วิธี|แบบไหน|\?)/.test(t)) {
         return handleCraftItem(t, t);
     }
 
@@ -1772,9 +2096,15 @@ function handleActionCommand(action, text = '') {
         return withdrawFromNearestChest(kw, 64);
     }
 
-    // 7. Gathering & Mining
-    if (act === 'chop_wood' || t.includes('ตัดไม้') || t.includes('ขุดไม้') || t.includes('chop') || t.includes('wood')) {
-        return handleChopWood(text || action);
+    // 6.5 Combined Gather + Build Shelter (checked BEFORE #7 so "ไปหาของ/ตัดไม้มาสร้างบ้าน" gathers & builds seamlessly!)
+    if (act === 'build_shelter' || t.includes('สร้างบ้าน') || t.includes('สร้างกระท่อม') || t.includes('ตั้งกระท่อม') || t.includes('สร้างที่พัก') || /\bshelter\b/.test(t)) {
+        return advancedSkills.buildShelter({ text: t });
+    }
+
+    // 7. Gathering & Mining (if Boss says "ตัดไม้เสร็จแล้วไปขุดหิน", do NOT re-chop wood!)
+    const woodAlreadyDone = /(?:ตัดไม้|ขุดไม้).*(?:เสร็จแล้ว|เรียบร้อย).*(?:ขุดหิน|หาหิน|ขุดแร่|หาแร่)/.test(t);
+    if (act === 'chop_wood' || (!woodAlreadyDone && (t.includes('ตัดไม้') || t.includes('ขุดไม้') || /\bchop\b/.test(t)))) {
+        return handleChopWood(cleanText || action);
     }
     if (t.includes('ขุดหิน') || t.includes('stone') || t.includes('cobble')) {
         return handleMineBlocks('stone', text);
@@ -1782,7 +2112,8 @@ function handleActionCommand(action, text = '') {
     if (t.includes('ขุดดิน') || t.includes('ขุดทราย') || t.includes('dirt') || t.includes('sand')) {
         return handleMineBlocks('dirt', text);
     }
-    if (t.includes('หาแร่') || t.includes('ขุดแร่') || t.includes('ขุดถ่าน') || t.includes('ขุดเหล็ก') || t.includes('ore') || t.includes('iron') || t.includes('coal')) {
+    const hasMineVerb = /(?:ขุด|หา|เจาะ|เหมือง|\bmine\b|\bdig\b)/.test(t);
+    if (act === 'mine_ore' || t.includes('หาแร่') || t.includes('ขุดแร่') || t.includes('เหมือง') || /\bore\b/.test(t) || (hasMineVerb && Boolean(detectOreRequest(t)))) {
         return handleMineBlocks('ore', text);
     }
     if (t.includes('กระบองเพชร') || t.includes('cactus')) {
@@ -1790,7 +2121,7 @@ function handleActionCommand(action, text = '') {
     }
 
     // 8. Drop / Give / Request Items (CRITICAL: NEVER drop if command is about chests, crafting, or home base!)
-    if (!t.includes('กล่อง') && !t.includes('หีบ') && !t.includes('คราฟ') && !t.includes('craft') && !t.includes('บ้าน')) {
+    if (!t.includes('กล่อง') && !t.includes('หีบ') && !t.includes('คราฟ') && !/\bcraft(?:ing)?\b/.test(t) && !t.includes('บ้าน')) {
         const hasRequestItem = t.includes('ขอเตียง') || t.includes('ขอไม้') || t.includes('ขอหิน') || 
                                t.includes('ขอแร่') || t.includes('ขออาหาร') || t.includes('ขอข้าว') || 
                                t.includes('ขอของ') || t.includes('ขออุปกรณ์') || t.includes('ขออาวุธ') ||
@@ -1803,27 +2134,43 @@ function handleActionCommand(action, text = '') {
                              t.includes('ดรอป') || t.includes('เทของ') || hasRequestItem ||
                              t.includes('drop') || t.includes('give') || t.includes('toss');
 
-        // Bed request vs Sleep
-        if (t.includes('เตียง') || t.includes('bed')) {
-            if (isDropOrGive && !t.includes('นอน') && !t.includes('sleep')) {
-                return deliverItemsToBoss('bed');
-            }
-            if (t.includes('ทิ้งเตียง') || t.includes('ขอเตียง') || t.includes('เอาเตียง') || t.includes('ส่งเตียง')) {
+        // Bed request vs Sleep (only deliver bed when Boss explicitly asks to drop/give a bed)
+        if ((t.includes('เตียง') || t.includes('bed')) && !t.includes('ทำเตียง') && !t.includes('สร้างเตียง')) {
+            if (t.includes('ทิ้งเตียง') || t.includes('ขอเตียง') || t.includes('เอาเตียง') || t.includes('ส่งเตียง') || (isDropOrGive && !t.includes('นอน') && !t.includes('sleep'))) {
                 return deliverItemsToBoss('bed');
             }
             if (t.includes('นอน') || t.includes('sleep') || t.includes('พัก')) {
                 return handleSleep();
             }
-            return deliverItemsToBoss('bed');
         }
 
-        // Wood drop/give
-        if ((t.includes('ไม้') || t.includes('wood')) && (isDropOrGive || t.includes('ขอไม้') || t.includes('เอาไม้') || t.includes('ทิ้งไม้'))) {
+        // Weapons & tools drop/give (checked BEFORE wood/stone so "อาวุธไม้ทิ้งมา" doesn't match raw wood!)
+        if ((t.includes('อาวุธ') || t.includes('ดาบ') || t.includes('weapon') || t.includes('sword')) && isDropOrGive) {
+            const tier = t.includes('ไม้') ? ':wooden' : (t.includes('หิน') ? ':stone' : '');
+            return deliverItemsToBoss(`weapons${tier}`);
+        }
+        if ((t.includes('อุปกรณ์') || t.includes('เครื่องมือ') || t.includes('ที่ขุด') || t.includes('ขวาน') || t.includes('พลั่ว') || t.includes('จอบ')) && isDropOrGive) {
+            const tier = t.includes('ไม้') ? ':wooden' : (t.includes('หิน') ? ':stone' : '');
+            return deliverItemsToBoss(`tools${tier}`);
+        }
+
+        // Drop all items (specific category drops below run after gear/weapons check; only catch generic 'all' here if 'ของ'/'ทั้งหมด'/'หมดเลย' has no specific material)
+        const mentionsSpecificMaterial = t.includes('ไม้') || t.includes('หิน') || t.includes('แร่') || t.includes('เหล็ก') || t.includes('ถ่าน') || t.includes('เพชร') || t.includes('อาหาร') || t.includes('ข้าว') || t.includes('กระบองเพชร');
+        const bareDropPhrase = /^(?:จาร์วิส\s*)?(?:โยนมาให้|โยนมา|ส่งมาให้|ส่งมา|ทิ้งมาให้|ทิ้งมา)(?:\s*(?:หน่อย|เลย|ที|ด้วย|ครับ))*$/i.test(t);
+        if (!mentionsSpecificMaterial && ((isDropOrGive && (t.includes('ทั้งหมด') || t.includes('หมดเลย') || t.includes('ทุกอย่าง') || t.includes('all'))) ||
+            bareDropPhrase ||
+            t.includes('ทิ้งของ') || t.includes('โยนของ') || t.includes('เอาของมา') || t.includes('ส่งของมา') || t.includes('ดรอปของ') || act === 'drop_items')) {
+            const includeGear = t.includes('ทั้งตัว') || t.includes('รวมอุปกรณ์') || t.includes('หมดเลย') || t.includes('อาวุธ');
+            return deliverItemsToBoss(includeGear ? 'everything' : 'all');
+        }
+
+        // Wood drop/give (skip if hunting/gathering verb like "หา" or "ตัด" unless explicitly giving)
+        if ((t.includes('ไม้') || t.includes('wood')) && !t.includes('ตัด') && (isDropOrGive || t.includes('ขอไม้') || t.includes('เอาไม้') || t.includes('ทิ้งไม้'))) {
             return deliverItemsToBoss('wood');
         }
 
         // Stone drop/give
-        if ((t.includes('หิน') || t.includes('stone')) && (isDropOrGive || t.includes('ขอหิน') || t.includes('เอาหิน') || t.includes('ทิ้งหิน'))) {
+        if ((t.includes('หิน') || t.includes('stone')) && !t.includes('ขุด') && (isDropOrGive || t.includes('ขอหิน') || t.includes('เอาหิน') || t.includes('ทิ้งหิน'))) {
             return deliverItemsToBoss('stone');
         }
 
@@ -1833,7 +2180,7 @@ function handleActionCommand(action, text = '') {
         }
 
         // Food drop/give
-        if ((t.includes('อาหาร') || t.includes('ข้าว') || t.includes('food')) && isDropOrGive) {
+        if ((t.includes('อาหาร') || t.includes('ข้าว') || t.includes('food')) && !t.includes('หา') && isDropOrGive) {
             return deliverItemsToBoss('food');
         }
 
@@ -1841,20 +2188,34 @@ function handleActionCommand(action, text = '') {
         if ((t.includes('กระบองเพชร') || t.includes('cactus')) && (isDropOrGive || t.includes('ขอกระบองเพชร') || t.includes('เอากระบองเพชร') || t.includes('ทิ้งกระบองเพชร'))) {
             return deliverItemsToBoss('cactus');
         }
-
-        // Drop all items
-        if ((isDropOrGive && (t.includes('ทั้งหมด') || t.includes('all'))) ||
-            t.includes('ทิ้งของ') || t.includes('โยนของ') || t.includes('เอาของมา') || t.includes('ส่งของมา') || t.includes('ดรอปของ') || act === 'drop_items') {
-            return deliverItemsToBoss('all');
-        }
     }
 
     // 8. Torches & Furnace
     if (t.includes('ปักไฟ') || t.includes('ปักคบเพลิง') || t.includes('วางไฟ') || t.includes('torch')) {
         return handlePlaceTorch();
     }
-    if (t.includes('เผาแร่') || t.includes('ย่างเนื้อ') || t.includes('เผาของ') || t.includes('จุดเตา') || t.includes('smelt')) {
+    if (t.includes('เผาแร่') || t.includes('ย่างเนื้อ') || t.includes('เผาของ') || t.includes('จุดเตา') || /\bsmelt\b/.test(t)) {
         return handleSmeltItems(t);
+    }
+
+    // 8b. Advanced Group-2 World Skills (Farm, Hunt Food, Breed, Build Shelter, Enchant, Brew, Villager Trade)
+    if (act === 'hunt_food' || act === 'hunt' || t.includes('ล่าสัตว์') || ((t.includes('ล่า') || t.includes('หาอาหาร') || t.includes('หาเนื้อ') || t.includes('ไปหา')) && /(?:วัว|หมู|ไก่|แกะ|สัตว์|เนื้อ)/.test(t))) {
+        return advancedSkills.huntFood(t);
+    }
+    if (act === 'farm' || t.includes('ทำฟาร์ม') || t.includes('เก็บเกี่ยว') || t.includes('ปลูกผัก') || /\bfarm\b/.test(t)) {
+        return advancedSkills.farmCrops();
+    }
+    if (act === 'breed_animals' || t.includes('ผสมพันธุ์') || t.includes('ให้อาหารสัตว์') || /\bbreed\b/.test(t)) {
+        return advancedSkills.breedAnimals();
+    }
+    if (act === 'enchant' || t.includes('เอนชานต์') || /\benchant\b/.test(t)) {
+        return advancedSkills.enchantGear(t);
+    }
+    if (act === 'brew' || t.includes('ปรุงยา') || /\bbrew\b/.test(t)) {
+        return advancedSkills.brewPotion(t);
+    }
+    if (act === 'trade' || t.includes('เทรด') || t.includes('แลกของ') || /\btrade\b/.test(t)) {
+        return advancedSkills.tradeVillager(t);
     }
 
     // 9. Status & Coordinates
@@ -1866,27 +2227,32 @@ function handleActionCommand(action, text = '') {
     }
 
     // 6. Combat & Bodyguard
-    if (act === 'guard' || t.includes('คุ้มกัน') || t.includes('ป้องกัน') || t.includes('guard') || t.includes('สู้')) {
+    if (act === 'guard' || t.includes('คุ้มกัน') || t.includes('ป้องกัน') || /\bguard\b/.test(t) || t === 'สู้' || t.includes('ต่อสู้') || t.includes('ช่วยสู้')) {
         return handleGuard();
     }
-    if (t.includes('ถอย') || t.includes('หนี') || t.includes('retreat')) {
+    if (t.includes('ถอย') || t.includes('หนี') || /\bretreat\b/.test(t)) {
         return handleFollow();
     }
 
     // 7. Survival & Health
-    if (act === 'sleep' || t.includes('นอน') || t.includes('sleep') || t.includes('พักผ่อน') || t.includes('ราตรีสวัสดิ์')) {
+    if (act === 'sleep' || t === 'นอน' || t === 'ไปนอน' || t === 'นอนเลย' || t === 'นอนได้' || /\bsleep\b/.test(t) || t === 'พักผ่อน' || t === 'ราตรีสวัสดิ์') {
         return handleSleep();
     }
-    if (act === 'wake' || t.includes('ตื่น') || t.includes('wake') || t.includes('ลุก') || t.includes('อรุณสวัสดิ์')) {
+    if (act === 'wake' || t === 'ตื่น' || t === 'ตื่นได้' || t === 'ลุก' || /\bwake\b/.test(t) || t === 'อรุณสวัสดิ์') {
         return handleWake();
     }
-    if (t.includes('กินข้าว') || t.includes('กินอาหาร') || t.includes('กิน') || t.includes('eat') || t.includes('food')) {
+    if (t === 'กิน' || t === 'กินข้าว' || t === 'กินอาหาร' || ((t.startsWith('กินข้าว') || t.startsWith('กินอาหาร')) && t.length <= 16) || /\beat\b/.test(t)) {
         return handleEatFood();
     }
 
     // 8. Help
-    if (t.includes('help') || t.includes('คำสั่ง') || t.includes('ช่วยด้วย') || t.includes('เมนู')) {
+    if (t === 'help' || t.includes('คำสั่ง') || t === 'ช่วยด้วย' || t.includes('เมนู')) {
         return handleHelp();
+    }
+
+    // 9. Natural Language Fallback via Sub-Cortex (qwen2.5:1.5b)
+    if (!options.fromBrain && (cleanText || action)) {
+        return brain.handleNaturalChat(options.username || 'Boss', cleanText || action);
     }
 
     bot.chat(`รับทราบคำสั่ง: ${text || action}`);
@@ -1897,20 +2263,62 @@ function handleActionCommand(action, text = '') {
 // In-Game Chat Listener
 // ---------------------------------------------------------------------------
 
+async function runAndLogTurn(action, text, options = {}) {
+    const username = options.username || 'Boss';
+    const source = options.source || 'ingame_chat';
+    const turnId = options.turnId || (++nextTurnId);
+    const userText = String(text || action || '').trim();
+    const beforeSeq = botChatSeq;
+    if (userText) {
+        convLogger.logUser({ username, text: userText, source, action });
+    }
+    let result = '';
+    try {
+        result = await turnContextStorage.run(turnId, () => handleActionCommand(action, text, { ...options, username }));
+        return result;
+    } finally {
+        const replies = recentBotChats
+            .filter(c => c.seq > beforeSeq && c.turnId === turnId)
+            .map(c => c.msg);
+        if (userText && replies.length > 0) {
+            convLogger.logTrainingPair({
+                username,
+                userText,
+                replies,
+                source,
+                actionResult: result,
+                brainStatus: brain.getStatus()
+            });
+        }
+    }
+}
+
 bot.on('chat', (username, message) => {
     if (username === bot.username) return;
-    console.log(`[CHAT] <${username}>: ${message}`);
+    const rawMsg = String(message || '').trim();
+    // Ignore Minecraft server command broadcasts like "[Sanior09: Teleported JARVIS_Suit to Sanior09]"
+    if (!rawMsg || rawMsg.endsWith(']') || /^(?:Teleported |Set |Given |Summoned |Killed |Cleared |Changed |Time set )/i.test(rawMsg)) {
+        return;
+    }
+    console.log(`[CHAT] <${username}>: ${rawMsg}`);
 
     const targetPlayer = bot.players[username];
     if (targetPlayer && targetPlayer.entity) {
         bot.lookAt(targetPlayer.entity.position.offset(0, 1.6, 0));
     }
 
-    handleActionCommand('', message);
+    runAndLogTurn('', message, { username, source: 'ingame_chat' }).catch(err => {
+        console.error('[JARVIS CHAT ERROR]', err);
+    });
 });
 
 bot.on('kicked', (reason) => {
     console.log(`[JARVIS] Kicked: ${reason}`);
+    brain.stop();
+});
+
+bot.on('end', () => {
+    brain.stop();
 });
 
 bot.on('error', (err) => {
@@ -1981,8 +2389,46 @@ const server = http.createServer((req, res) => {
             food: bot.food,
             position: bot.entity ? bot.entity.position : null,
             boss_visible: !!(boss && boss.entity),
-            isGuarding: isGuarding
+            isGuarding: isGuarding,
+            brain: brain.getStatus()
         }));
+    }
+
+    if (req.method === 'GET' && req.url === '/brain') {
+        res.writeHead(200);
+        return res.end(JSON.stringify(brain.getStatus()));
+    }
+
+    if (req.method === 'GET' && req.url === '/voice_outbox') {
+        const cutoff = Date.now() - 45000;
+        const messages = proactiveSpeechQueue.filter(item => item.at >= cutoff).map(item => item.msg);
+        proactiveSpeechQueue.length = 0;
+        res.writeHead(200);
+        return res.end(JSON.stringify({ messages }));
+    }
+
+    if (req.method === 'POST' && req.url === '/brain') {
+        let body = '';
+        req.on('data', chunk => { body += chunk; });
+        req.on('end', async () => {
+            try {
+                const data = JSON.parse(body || '{}');
+                let result;
+                if (typeof data.enabled === 'boolean') {
+                    result = brain.setEnabled(data.enabled);
+                } else if (data.action === 'think') {
+                    result = await brain.thinkAndAct(data.trigger || 'manual_api');
+                } else {
+                    result = brain.getStatus();
+                }
+                res.writeHead(200);
+                res.end(JSON.stringify({ success: true, result, status: brain.getStatus() }));
+            } catch (err) {
+                res.writeHead(400);
+                res.end(JSON.stringify({ success: false, error: err.message }));
+            }
+        });
+        return;
     }
 
     if (req.method === 'GET' && req.url === '/skills') {
@@ -2022,9 +2468,84 @@ const server = http.createServer((req, res) => {
                 const data = JSON.parse(body || '{}');
                 const action = data.action || '';
                 const text = data.text || '';
-                const result = await handleActionCommand(action, text);
+                const turnId = ++nextTurnId;
+                const beforeSeq = botChatSeq;
+                let turnDone = false;
+                let turnResult = '';
+                let turnErr = null;
+                let bgTracked = false;
+
+                // Register chat waiter BEFORE starting runAndLogTurn so synchronous bot.chat() on tick 0 triggers ACK immediately!
+                let settled = false;
+                let ackTimer = null;
+                let maxTimer = null;
+                let resolveWait = null;
+
+                const finishWait = () => {
+                    if (settled) return;
+                    settled = true;
+                    chatEmitWaiters.delete(onEmit);
+                    if (ackTimer) clearTimeout(ackTimer);
+                    if (maxTimer) clearTimeout(maxTimer);
+                    if (resolveWait) resolveWait();
+                };
+
+                const onEmit = (_seq, emittedTurnId) => {
+                    if (emittedTurnId && emittedTurnId !== turnId) return;
+                    if (!ackTimer && !settled) {
+                        ackTimer = setTimeout(finishWait, 180);
+                    }
+                };
+
+                chatEmitWaiters.add(onEmit);
+
+                const turnPromise = Promise.resolve(
+                    runAndLogTurn(action, text, { username: data.username || 'Boss', source: 'voice_or_http', turnId })
+                ).then(resVal => {
+                    turnDone = true;
+                    turnResult = resVal;
+                    return { done: true, result: resVal };
+                }).catch(err => {
+                    turnDone = true;
+                    turnErr = err;
+                    throw err;
+                }).finally(() => {
+                    if (bgTracked) {
+                        activeVoiceBackgroundCount = Math.max(0, activeVoiceBackgroundCount - 1);
+                    }
+                });
+
+                // Respond immediately once the turn completes OR shortly after J.A.R.V.I.S. emits his start ACK
+                // so Voice TTS speaks "กำลังออกไปตัดไม้..." BEFORE walking away, while follow-ups go via /voice_outbox.
+                await new Promise((resolve) => {
+                    resolveWait = resolve;
+                    if (turnDone) return finishWait();
+                    maxTimer = setTimeout(finishWait, 15000);
+                    turnPromise.then(finishWait, finishWait);
+                });
+
+                if (turnErr && turnDone) {
+                    throw turnErr;
+                }
+
+                const spoken = recentBotChats
+                    .filter(c => c.seq > beforeSeq && c.turnId === turnId)
+                    .map(c => c.msg)
+                    .join(' ')
+                    .trim();
+
+                if (!turnDone) {
+                    bgTracked = true;
+                    activeVoiceBackgroundCount += 1;
+                }
+
                 res.writeHead(200);
-                res.end(JSON.stringify({ success: true, result }));
+                res.end(JSON.stringify({
+                    success: true,
+                    pending: !turnDone,
+                    result: turnDone ? turnResult : 'Running in background',
+                    spoken
+                }));
             } catch (err) {
                 res.writeHead(400);
                 res.end(JSON.stringify({ success: false, error: err.message }));

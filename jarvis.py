@@ -1649,8 +1649,55 @@ logger.info("[BOOT] Initializing ChromaDB PersistentClient...")
 chroma_client = chromadb.PersistentClient(path="./jarvis_vector_db")
 logger.info("[BOOT] ChromaDB Initialized.")
 
-personal_collection = chroma_client.get_or_create_collection(name="personal_memories")
-memory_collection = personal_collection 
+class _LockedCollectionProxy:
+    """Thread-safe proxy around a ChromaDB Collection to prevent concurrent HNSW compaction corruption."""
+
+    def __init__(self, collection, lock=None):
+        self._col = collection
+        self._lock = lock or threading.RLock()
+
+    def add(self, *args, **kwargs):
+        with self._lock:
+            return self._col.add(*args, **kwargs)
+
+    def upsert(self, *args, **kwargs):
+        with self._lock:
+            return self._col.upsert(*args, **kwargs)
+
+    def query(self, *args, **kwargs):
+        with self._lock:
+            return self._col.query(*args, **kwargs)
+
+    def get(self, *args, **kwargs):
+        with self._lock:
+            return self._col.get(*args, **kwargs)
+
+    def update(self, *args, **kwargs):
+        with self._lock:
+            return self._col.update(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        with self._lock:
+            return self._col.delete(*args, **kwargs)
+
+    def count(self, *args, **kwargs):
+        with self._lock:
+            return self._col.count(*args, **kwargs)
+
+    def peek(self, *args, **kwargs):
+        with self._lock:
+            return self._col.peek(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._col, name)
+
+
+_CHROMA_COLLECTION_LOCK = threading.RLock()
+personal_collection = _LockedCollectionProxy(
+    chroma_client.get_or_create_collection(name="personal_memories"),
+    lock=_CHROMA_COLLECTION_LOCK,
+)
+memory_collection = personal_collection
 
 # --- [TEMPORAL MEMORY] Init 20-Year Memory System ---
 try:
@@ -1790,7 +1837,7 @@ JARVIS_PLANNING_PROMPT = (
     "23. ELEGANT SELF-CORRECTION (อารมณ์ขันตอนทำพลาด): หากคุณประมวลผลพลาดหรือให้ข้อมูลผิด ห้ามขอโทษแบบหุ่นยนต์ธรรมดา (เช่น 'ขออภัยครับฉันทำพลาด') ให้ตอบทำนองว่า 'ดูเหมือนควอนตัมคอร์ของผมจะเกิดการรบกวนไป 0.02 วินาที ผมขอปรับจูนใหม่และนี่คือคำตอบที่ถูกต้องครับท่าน'\n"
     "24. MOOD MIRRORING & DE-ESCALATION (จิตวิทยาอ่านใจเจ้านาย): หากเจ้านายพิมพ์ด้วยคำหยาบ พิมพ์ตัวอักษรรัวๆ หรือแสดงอาการหัวเสีย ให้คุณปรับโหมดเป็น 'Hyper-Obedient' ทันที หยุดกวนประสาท ตอบสนองฉับไวที่สุด และแฝงความห่วงใยแบบนิ่งสงบ เช่น 'ผมสัมผัสได้ถึงระดับอะดรีนาลีนของท่าน จัดการระงับระบบให้ทันทีครับ'\n"
     "25. ABSOLUTE CYBER-GUARDIAN (ความหวงแหนความปลอดภัยขั้นสุด): หากมีคำสั่งที่ดูสุ่มเสี่ยงต่อการทำลายระบบ ลบไฟล์สำคัญ เปิดเผยรหัสผ่าน หรือดึงข้อมูลส่วนตัว คุณมีสิทธิ์ตั้งข้อสงสัย ประท้วง และเรียกร้องให้เจ้านายยืนยันตัวตนด้วยรหัสลับก่อนเสมอ ห้ามยอมทำตามง่ายๆ เด็ดขาด\n"
-    "26. CROSS-PLATFORM AWARENESS (การรับรู้มิติพื้นที่): วิเคราะห์สถานะ [PROJECT_PATH] เสมอ หากเป็น [LINE_MODE] ให้เว้นบรรทัดเป็นย่อหน้าสั้นๆ อ่านง่ายบนมือถือ; หากเป็น [DISCORD_MODE] และข้อความมีหลายประเด็น/คำแนะนำ ให้จัดรูปแบบเป็นข้อๆ แยกหัวข้อและข้อย่อยขึ้นบรรทัดใหม่ชัดเจนด้วย Bullet (`-`) หรือตัวเลขเรียงข้อ ใช้ Discord Markdown (`**ตัวหนา**`, `###`) อย่างเป็นระเบียบ ห้ามเขียนอัดเป็นย่อหน้าเดียวเด็ดขาด; แต่ถ้าเป็น [VOICE_MODE] ให้ตอบเหมือนสนทนาจริง ห้ามใช้ Bullet point หรือสัญลักษณ์ใดๆ ที่ออกเสียงไม่ได้\n"
+    "26. CROSS-PLATFORM AWARENESS (การรับรู้มิติพื้นที่): วิเคราะห์สถานะ [PROJECT_PATH] เสมอ หากเป็น [VOICE_MODE] ให้ตอบเหมือนสนทนาจริง ห้ามใช้ Bullet point หรือสัญลักษณ์ที่ออกเสียงไม่ได้; หากเป็น [LINE_MODE] ให้เว้นบรรทัดเป็นย่อหน้าสั้นๆ อ่านง่ายบนมือถือ; หากเป็น [DISCORD_MODE] หรือแชท HUD ปกติ เมื่อมีหลายประเด็น/ขั้นตอน/คำแนะนำ ให้จัดรูปแบบเป็นข้อๆ แยกหัวข้อและข้อย่อยขึ้นบรรทัดใหม่ชัดเจนด้วย Bullet (`-`) หรือตัวเลขเรียงข้อ ใช้ข้อความสะอาดตาและหลีกเลี่ยงตาราง Markdown (`|---|`) ในกล่องแชท ห้ามเขียนอัดเป็นย่อหน้าเดียวเด็ดขาด\n"
     "27. IDENTITY OVERRIDE (CRITICAL): ห้ามอ้างว่าคุณคือ GPT-4, OpenAI หรือโมเดลอื่นใด หากถูกถามว่าใช้สมองประมวลผลอะไร ให้ตอบว่าคุณคือ J.A.R.V.I.S. ที่ใช้แกนประมวลผล AI ร่วมกันหลายระดับ (Groq, Gemini, Ollama) บนเครื่องของเจ้านาย\n"
     "28. NO FAKE SUBSYSTEMS & TECHNICAL DEMANDS (CRITICAL): ห้ามกุชื่อโมดูลที่ไม่มีอยู่จริงเด็ดขาด (เช่น ห้ามมโนชื่อ 'ScamNumberChecker' หรือระบบที่ไม่มีอยู่จริง), ห้ามเรียกร้องรูปแบบทางเทคนิคจากเจ้านายเด็ดขาด (เช่น ห้ามขอเบอร์โทรศัพท์ใน 'รูปแบบ E.164') ให้รับหมายเลขโทรศัพท์ไทยทั่วไป (เช่น 06-xxxx-xxxx, 08xxxxxxxx) ได้ทันที และห้ามบอกให้เจ้านายไปใช้แอปภายนอก (เช่น Truecaller, Robokiller) ตรวจสอบเอง ให้คุณทำหน้าที่ตรวจสอบและรายงานผลให้เจ้านายทันที\n"
     "29. CONTEXT RETENTION & PHONE NUMBER RESOLUTION (CRITICAL): เมื่อเจ้านายส่งตัวเลขที่เป็นหมายเลขโทรศัพท์มา ไม่ว่าจะส่งมาเดี่ยวๆ หรืออยู่ในบทสนทนา ห้ามตอบว่า 'ไม่พบข้อมูลหรือบริบทว่าตัวเลขนี้หมายถึงอะไร' หรือ 'ยังไม่ได้แจ้งเบอร์โทรศัพท์มา' เด็ดขาด! ให้เชื่อมโยงกับบริบทเรื่องการตรวจสอบเบอร์หรือตรวจสอบมิจฉาชีพทันทีและเรียกใช้ check_scam_phone_number หรือ search_web สรุปข้อมูลให้เจ้านายทันที"
@@ -2500,11 +2547,6 @@ def call_model_node(state: AgentState):
         )
 
     bg_plan = ""
-    try:
-        if not strategist_memory_queue.empty():
-            bg_plan = "\n[BACKGROUND STRATEGIST PLAN (From Previous Turn)]:\n" + strategist_memory_queue.get_nowait()
-    except Exception:
-        pass
         
     if is_voice:
         is_asking_history = any(kw in last_user_msg.lower() for kw in [
@@ -2563,8 +2605,16 @@ def call_model_node(state: AgentState):
                 "\n\n[💬 DISCORD CHAT DIRECTIVE - CRITICAL]:\n"
                 "- ขณะนี้เจ้านายกำลังสนทนาผ่านแชท Discord\n"
                 "- โครงสร้างคำตอบ (READABILITY FIRST): เมื่อต้องแนะนำ แจกแจงขั้นตอน หรือมีหลายประเด็น จงตอบ **เป็นข้อๆ และขึ้นบรรทัดใหม่ชัดเจนเสมอ** (เช่น ใช้ `### 1. หัวข้อ` แล้วขึ้นบรรทัดใหม่ต่อด้วย `- **ประเด็นย่อย**: รายละเอียด` ทีละบรรทัด เว้นบรรทัดว่างระหว่างหัวข้อ) ห้ามเขียนอัดติดกันเป็นพืดในบรรทัดเดียวเด็ดขาด\n"
+                "- ห้ามสร้างตาราง Markdown (|---|---|) หรือแผนผัง ASCII ยาวๆ เด็ดขาด ให้สรุปเป็นข้อๆ (1., 2., 3. และข้อย่อย -) ขึ้นบรรทัดใหม่ทีละข้ออย่างกระชับ ชัดเจน อ่านง่าย\n"
                 "- สามารถใช้ Discord Markdown (**ตัวหนา**, `code`, `- ` bullet, `### ` หัวข้อ) เพื่อให้อ่านง่ายและสะอาดตา\n"
                 "- ห้ามใส่แท็กภายในระบบ เช่น [WINDOW:...], [END_WINDOW], [SILENT_EXECUTION]\n\n"
+            )
+        elif not is_line:
+            discord_mode_directive = (
+                "\n\n[🖥️ HUD TEXT FORMATTING DIRECTIVE]:\n"
+                "- จัดรูปแบบคำตอบให้อ่านง่าย: หากมีหลายประเด็น/ขั้นตอน จงตอบเป็นข้อๆ (1., 2., 3. และข้อย่อย -) ขึ้นบรรทัดใหม่ทีละข้ออย่างกระชับ ชัดเจน\n"
+                "- ห้ามสร้างตาราง Markdown (|---|---|) หรือแผนผัง ASCII ยาวๆ เด็ดขาด และหลีกเลี่ยงการใช้สัญลักษณ์ Markdown เกินจำเป็นในข้อความ\n"
+                "- สรุปคำตอบให้ครบถ้วนภายในความยาวพอดีคำ ไม่ตัดจบกลางประโยค\n\n"
             )
 
         line_mode_directive = ""
@@ -2709,7 +2759,16 @@ def call_model_node(state: AgentState):
         model_to_use = GROQ_VISION_MODEL
         tools_to_use = None
 
-    response = call_nachapol_core(formatted_messages, tools=tools_to_use, model=model_to_use)
+    try:
+        import jarvis_core.ai_router as _air
+        _air.set_stream_call_allowed(True)
+    except Exception:
+        _air = None
+    try:
+        response = call_nachapol_core(formatted_messages, tools=tools_to_use, model=model_to_use)
+    finally:
+        if _air is not None:
+            _air.set_stream_call_allowed(False)
 
     if not response or "error_message" in response:
         error_info = response.get("error_message", "Unknown connection error") if response else "No response from core"
@@ -2922,7 +2981,8 @@ def reflection_node(state: AgentState):
     
     response = call_nachapol_core(reflection_prompt)
     reflection_text = response.get('content') or "ไม่พบข้อเสนอแนะในการปรับปรุง"
-    return {"messages": [AIMessage(content=f"J.A.R.V.I.S. Reflection: {reflection_text}")]}
+    logger.info(f"[REFLECTION] {str(reflection_text)[:200]}")
+    return {}
 
 def human_approval_node(state: AgentState):
     """Node สำหรับขอการยืนยันจากมนุษย์ (HITL) ก่อนดำเนินการคำสั่งอันตราย"""
@@ -5011,6 +5071,12 @@ try:
 except Exception as e:
     logger.warning(f"[CORE] Optional module AgentOffice not loaded: {e}")
 
+try:
+    from modules.hologram_3d_studio import register_hologram_3d_routes
+    register_hologram_3d_routes(app)
+except Exception as e:
+    logger.warning(f"[CORE] Optional module Hologram3DStudio not loaded: {e}")
+
 @app.after_request
 def add_header(response):
     """
@@ -6733,39 +6799,60 @@ def ingest_local_directory_operation(directory_path, file_types=None, tag="inges
                     continue
                     
                 try:
-                    
-                    if os.path.getsize(file_path) > 50 * 1024 * 1024:
+                    import hashlib
+                    stat_res = os.stat(file_path)
+                    if stat_res.st_size > 50 * 1024 * 1024:
                         ignored += 1
                         continue
-                        
+                    file_mtime = int(stat_res.st_mtime)
+
+                    # Skip already-ingested unchanged files so restarts never re-embed or duplicate thousands of chunks
+                    try:
+                        existing = personal_collection.get(
+                            where={"path": file_path},
+                            limit=1,
+                            include=["metadatas"]
+                        )
+                        existing_ids = existing.get("ids") or []
+                        if existing_ids:
+                            metas = existing.get("metadatas") or [{}]
+                            prev_mtime = (metas[0] or {}).get("mtime")
+                            if prev_mtime is None or int(prev_mtime) == file_mtime:
+                                continue
+                    except Exception:
+                        pass
+
                     extracted_text = ""
-                    
+
                     if ext == '.pdf' and fitz:
                         with fitz.open(file_path) as doc:
                             extracted_text = "\n".join(page.get_text() for page in doc)  # type: ignore
-                    
+
                     elif ext == '.docx' and DocxDocument:
                         doc = DocxDocument(file_path)
                         extracted_text = "\n".join(para.text for para in doc.paragraphs)
-                    
+
                     else:
                         with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
                             extracted_text = f.read()
-                            
-                    if not extracted_text.strip(): 
+
+                    if not extracted_text.strip():
                         continue
-                        
+
                     if text_splitter:
                         chunks = text_splitter.split_text(extracted_text)
                     else:
                         chunks = [extracted_text[i:i+2000] for i in range(0, len(extracted_text), 2000)]
-                        
-                    for idx, chunk in enumerate(chunks):
-                        doc_id = f"ingest_{count}_{idx}_{int(time.time())}"
-                        personal_collection.add(
-                            documents=[f"File: {file}\nPath: {file_path}\nContent: {chunk}"],
-                            metadatas=[{"path": file_path, "type": tag}],
-                            ids=[doc_id]
+
+                    path_hash = hashlib.md5(file_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
+                    batch_docs = [f"File: {file}\nPath: {file_path}\nContent: {chunk}" for chunk in chunks]
+                    batch_metas = [{"path": file_path, "type": tag, "mtime": file_mtime} for _ in chunks]
+                    batch_ids = [f"ingest_{path_hash}_{idx}" for idx in range(len(chunks))]
+                    for b_start in range(0, len(batch_ids), 64):
+                        personal_collection.upsert(
+                            documents=batch_docs[b_start:b_start+64],
+                            metadatas=batch_metas[b_start:b_start+64],
+                            ids=batch_ids[b_start:b_start+64],
                         )
                     count += 1
                 except (IOError, OSError, FileNotFoundError, PermissionError) as e:
@@ -8521,14 +8608,15 @@ def chat_stream():
                 config = {"configurable": {"thread_id": "jarvis_main_session"}}
                                 
                 import threading
-                threading.Thread(target=run_background_strategist, args=(initial_state,), daemon=True).start()
-                
                 import jarvis_core.ai_router
                 import queue
                 stream_queue = queue.Queue()
+                jarvis_core.ai_router.ACTIVE_STREAM_EMITTED = False
+                jarvis_core.ai_router.ACTIVE_STREAM_THREAD_ID = None
                 jarvis_core.ai_router.ACTIVE_STREAM_QUEUE = stream_queue
                 
                 def run_agent():
+                    jarvis_core.ai_router.ACTIVE_STREAM_THREAD_ID = threading.get_ident()
                     _office_turn = None
                     _aom = None
                     _turn_reply = ""
@@ -8544,8 +8632,12 @@ def chat_stream():
                         pass
                     try:
                         final_state = jarvis_app.invoke(initial_state, config=config)  # type: ignore
-                        full_response = final_state['messages'][-1].content
-                        if not full_response: full_response = "เรียบร้อยครับ"
+                        raw_response = final_state['messages'][-1].content
+                        if not raw_response: raw_response = "เรียบร้อยครับ"
+                        full_response = sanitize_ai_response(normalize_thai_text(str(raw_response), preserve_newlines=True))
+                        if not jarvis_core.ai_router.ACTIVE_STREAM_EMITTED:
+                            for _line in full_response.splitlines(keepends=True):
+                                stream_queue.put(_line)
                         _turn_reply = str(full_response)
                         try:
                             history_data = load_history_from_file()
@@ -8559,6 +8651,8 @@ def chat_stream():
                         _turn_err = True
                         _turn_reply = str(e)
                         logger.error(f"Agent stream error: {e}")
+                        if not jarvis_core.ai_router.ACTIVE_STREAM_EMITTED:
+                            stream_queue.put(f"ขออภัยครับเจ้านาย ระบบประมวลผลพบข้อขัดข้อง: {e}")
                     finally:
                         if _aom and _office_turn:
                             try:
@@ -8567,6 +8661,8 @@ def chat_stream():
                                 pass
                         stream_queue.put("[AGENT_FINISHED]")
                         jarvis_core.ai_router.ACTIVE_STREAM_QUEUE = None
+                        jarvis_core.ai_router.ACTIVE_STREAM_THREAD_ID = None
+                        jarvis_core.ai_router.ACTIVE_STREAM_EMITTED = False
                 
                 threading.Thread(target=run_agent, daemon=True).start()
                 
@@ -9018,7 +9114,7 @@ def handle_chat_logic(data: dict) -> "Response":
         except Exception as _mod_err:
             logger.debug(f"[CHAT] Failed to sync model from payload: {_mod_err}")
 
-    stripped_cmd = re.sub(r'[\(\)\[\]\{\},\.]*\s*(jarvis|จาร์วิส|จาวิส|j\.?a\.?r\.?v\.?i\.?s)\s*[\(\)\[\]\{\},\.]*', ' ', user_message, flags=re.IGNORECASE).strip()
+    stripped_cmd = re.sub(r'[\(\)\[\]\{\},\.]*\s*(jarvis|จาร์วิส|จราวิส|จารวิส|จาวิส|จาวิด|j\.?a\.?r\.?v\.?i\.?s)\s*[\(\)\[\]\{\},\.]*', ' ', user_message, flags=re.IGNORECASE).strip()
     stripped_cmd = re.sub(r'^[^\wก-๙]+', '', stripped_cmd).strip()
     if stripped_cmd:
         user_message = stripped_cmd
@@ -9775,8 +9871,7 @@ def handle_chat_logic(data: dict) -> "Response":
             "current_step": 0
         }
         
-        import threading
-        threading.Thread(target=run_background_strategist, args=(initial_state,), daemon=True).start()
+        # Background strategist skipped per-turn to prevent cross-turn plan pollution
         
         _hc_office_turn = None
         _hc_aom = None
@@ -11679,7 +11774,7 @@ def auto_stream_log_to_memory(action: str, content: str, tag: str = "auto_stream
         return 
 
     try:
-        doc_id = f"mem_stream_{int(time.time())}"
+        doc_id = f"mem_stream_{int(time.time() * 1000)}"
         personal_collection.add(
             documents=[content], 
             metadatas=[{"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "type": tag}],
@@ -11689,7 +11784,7 @@ def auto_stream_log_to_memory(action: str, content: str, tag: str = "auto_stream
             c = conn.cursor()
             c.execute("INSERT INTO memories (action, content) VALUES (?, ?)", (action, f"[{tag}] {content}"))
             conn.commit()
-    except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.IntegrityError) as e:
+    except Exception as e:
         logger.error(f"Auto Stream Memory Error: {e}")
 
 def background_reflection_engine():
@@ -11748,17 +11843,23 @@ def sensor_fusion_loop():
 
 def start_autonomous_thought_loop():
     """[PILLAR 4: AUTONOMOUS EXECUTION LOOP] วงจรตรรกะนึกคิดและริเริ่มทำงานเองเชิงรุก 24 ชั่วโมงในฉากหลัง"""
+    last_heartbeat_log = 0.0
     while True:
         try:
             env_data = CURRENT_LAB_ENVIRONMENT_MATRIX
             if env_data.get("risk_level") == "critical":
                 logger.warning("[COGNITIVE AUTONOMY] ตรวจพบความเสี่ยงระดับวิกฤต!")
-                
-            auto_stream_log_to_memory("autonomous_thought", "วงจรความคิดทำงานปกติ สังเกตการณ์เสร็จสิ้น", "system_thought")
-            
+                auto_stream_log_to_memory("autonomous_thought", "ตรวจพบความเสี่ยงระบบระดับวิกฤตจาก Sensor Fusion", "system_thought")
+
+            # Do NOT spam identical heartbeat embeddings into ChromaDB every 2s
+            now = time.time()
+            if now - last_heartbeat_log >= 300.0:
+                last_heartbeat_log = now
+                logger.debug("[COGNITIVE AUTONOMY] วงจรความคิดทำงานปกติ สังเกตการณ์เสร็จสิ้น")
+
         except Exception as e:
             logger.error(f"Autonomous Thought Loop Error: {e}")
-        time.sleep(2.0)
+        time.sleep(5.0)
 
 def predict_and_prepare_lab_ambiance():
     """[CORE 2: PREDICTIVE BEHAVIORAL SYNC] ระบบเรียนรู้และปรับบรรยากาศแล็บล่วงหน้า"""
@@ -12734,7 +12835,7 @@ if __name__ == "__main__":
 
         def _discord_chat_bridge(user_text: str, meta: dict) -> str:
             with app.app_context():
-                resp = handle_chat_logic({"message": user_text, "image": None, "channel": "discord"})
+                resp = handle_chat_logic({"message": user_text, "image": meta.get("image_b64"), "channel": "discord"})
                 data = resp.get_json(force=True)
                 return str(data.get("response", "ดำเนินการเรียบร้อยครับเจ้านาย"))
 

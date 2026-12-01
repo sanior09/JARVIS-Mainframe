@@ -154,6 +154,21 @@ class JarvisNotifier:
             msg += f"\nรายละเอียด: {detail}"
         self.send_push_async(msg)
 
+    def _mirror_to_discord(self, title: str, body: str, level: str = "info") -> None:
+        """Non-blocking mirror of system notifications into Discord system-alerts if active."""
+        def _send():
+            try:
+                from modules.jarvis_discord_adapter import get_discord_adapter
+                adapter = get_discord_adapter()
+                if adapter and adapter.is_active:
+                    adapter.send_notification(message=body, title=title, level=level)
+            except Exception:
+                pass
+        try:
+            self._executor.submit(_send)
+        except Exception:
+            pass
+
     def notify_error(self, error: str, context: str = "") -> None:
         """
         ❌ แจ้งเตือนเมื่อเกิดข้อผิดพลาดสำคัญ (Error Alert)
@@ -166,6 +181,11 @@ class JarvisNotifier:
         if context:
             msg += f"\nตำแหน่ง/บริบท: {context}"
         self.send_push_async(msg)
+        self._mirror_to_discord(
+            title="❌ J.A.R.V.I.S. System Error",
+            body=f"**ข้อผิดพลาด:** {error}" + (f"\n**บริบท:** `{context}`" if context else ""),
+            level="error",
+        )
 
     def notify_alert(
         self,
@@ -184,6 +204,8 @@ class JarvisNotifier:
 
         formatted = f"⚠️ [JARVIS {level.upper()}]\n{msg}"
         self.send_push_async(formatted)
+        lvl = "error" if level.upper() in ("ERROR", "CRITICAL") else "warning"
+        self._mirror_to_discord(title=f"⚠️ J.A.R.V.I.S. {level.upper()}", body=msg, level=lvl)
 
     def notify_info(self, title: str, body: str = "") -> None:
         """
@@ -194,6 +216,7 @@ class JarvisNotifier:
         if body:
             msg += f"\n{body}"
         self.send_push_async(msg)
+        self._mirror_to_discord(title=f"ℹ️ {title}", body=body or title, level="info")
 
 
 # Global Singleton Notifier

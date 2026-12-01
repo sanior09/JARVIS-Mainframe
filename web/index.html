@@ -8,9 +8,10 @@
     <script>window.JARVIS_TOKEN = "{{ api_token }}";</script>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Thai:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='agent_office.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='hologram_3d_studio.css') }}">
     <script src="https://www.youtube.com/iframe_api"></script>
     <style>
         /* Hologram JARVIS Animation Overrides */
@@ -289,6 +290,7 @@
         <button class="nachapol-btn" id="thermal-toggle" onclick="toggleThermalMode()">THERMAL: OFF</button>
         <button class="nachapol-btn" id="spatial-toggle" onclick="toggleSpatialMode()">SPATIAL SCANNER</button>
         <button class="nachapol-btn" id="ar-workbench-toggle" onclick="toggleARWorkbench()" style="border-color: #00ffff; color: #00ffff; box-shadow: 0 0 12px rgba(0, 255, 255, 0.4);">⌖ AR WORKBENCH</button>
+        <button class="nachapol-btn" id="hologram-3d-toggle" onclick="toggleHologram3DStudio()" style="border-color: #00ff9d; color: #00ff9d; box-shadow: 0 0 12px rgba(0, 255, 157, 0.35);">◈ โฮโลแกรม 3 มิติ</button>
         <button class="nachapol-btn" id="office-toggle" onclick="toggleAgentOffice()">AGENT OFFICE</button>
         <button class="nachapol-btn" onclick="closeAllHolograms()">CLOSE ALL HOLOGRAMS</button>
         <button class="nachapol-btn btn-reset" onclick="resetMemory()">PURGE MEMORY</button>
@@ -481,6 +483,7 @@
     <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
     <script src="{{ url_for('static', filename='script.js') }}"></script>
     <script src="{{ url_for('static', filename='agent_office.js') }}"></script>
+    <script src="{{ url_for('static', filename='hologram_3d_studio.js') }}"></script>
 
 </body>
 

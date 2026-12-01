@@ -28,9 +28,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import logging
 import re
+import wave
+try:
+    import requests
+except ImportError:
+    requests = None  # type: ignore
 try:
     import pyttsx3
 except ImportError:
@@ -58,7 +64,171 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Callable, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+DEFAULT_GEMINI_TTS_MODELS: Tuple[str, ...] = (
+    "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-flash-preview-tts",
+    "gemini-3.8-flash-tts",
+)
+DEFAULT_GEMINI_TTS_VOICE = "Charon"
+
+_DUP_KHAP_THAN_RE = re.compile(r"ครับท่าน(?:\s*ครับท่าน|\s*ครับ)+")
+_DUP_KHAP_RE = re.compile(r"ครับ(?:\s*ครับ)+")
+_DUP_KHA_RE = re.compile(r"(ค่ะ|คะ)(?:\s*(?:ค่ะ|คะ))+")
+_DUP_VOCATIVE_KHAP_RE = re.compile(
+    r"(นะครับ|ครับผม|ครับ)(\s*(?:คุณ|พี่|น้อง)?\s*[ก-๙a-zA-Z0-9._\-]{1,24})\s*(?:นะครับ|ครับ)(?=$|[\s,.\?!…])"
+)
+
+
+def dedupe_thai_polite_endings(text: str) -> str:
+    """ลดคำลงท้ายสุภาพที่ซ้ำซ้อน (เช่น 'ได้ครับครับ' -> 'ได้ครับ', 'หวัดดีครับคุณตาลครับ' -> 'หวัดดีครับคุณตาล')."""
+    if not text:
+        return ""
+    out = _DUP_KHAP_THAN_RE.sub("ครับท่าน", text)
+    out = _DUP_KHAP_RE.sub("ครับ", out)
+    out = _DUP_VOCATIVE_KHAP_RE.sub(r"\1\2", out)
+    return _DUP_KHA_RE.sub(r"\1", out)
+
+
+def gemini_audio_bytes_to_wav_bytes(raw_bytes: bytes, mime_type: str = "") -> bytes:
+    """
+    แปลงข้อมูลเสียงจาก Gemini Native TTS inlineData เป็นไฟล์ WAV มาตรฐาน:
+      1. หาก raw_bytes เป็นไฟล์ WAV อยู่แล้ว (ขึ้นต้นด้วย b'RIFF' เช่นจาก gemini-3.8-flash-lite-tts)
+         -> คืนค่า raw_bytes ตรงๆ ห้ามห่อหัว WAV ซ้ำเด็ดขาด
+      2. หากเป็น raw PCM 16-bit (เช่น audio/L16;codec=pcm;rate=24000 จาก gemini-2.5-flash-preview-tts)
+         -> อ่านค่า rate จาก mimeType (default 24000) แล้วห่อ WAV header (1ch, 16-bit)
+    """
+    if not raw_bytes:
+        return b""
+    if raw_bytes[:4] == b"RIFF":
+        return raw_bytes
+
+    sample_rate = 24000
+    channels = 1
+    m_rate = re.search(r"rate=(\d+)", mime_type or "", flags=re.IGNORECASE)
+    if m_rate:
+        try:
+            sample_rate = max(8000, int(m_rate.group(1)))
+        except ValueError:
+            sample_rate = 24000
+    m_ch = re.search(r"channels=(\d+)", mime_type or "", flags=re.IGNORECASE)
+    if m_ch:
+        try:
+            channels = max(1, min(2, int(m_ch.group(1))))
+        except ValueError:
+            channels = 1
+
+    frame_align = 2 * channels
+    usable = len(raw_bytes) - (len(raw_bytes) % frame_align)
+    if usable <= 0:
+        return b""
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(raw_bytes[:usable])
+    return buf.getvalue()
+
+
+def shape_jarvis_vocal_tone_wav_bytes(
+    wav_bytes: bytes,
+    pitch_factor: Optional[float] = None,
+    deboom_strength: float = 0.44,
+    presence_boost: float = 0.24,
+    hud_ambience: float = 0.055,
+) -> bytes:
+    """
+    [J.A.R.V.I.S. ACOUSTIC TONE SHAPER — Pure NumPy DSP]
+    ปรับโทนเสียงของโมเดล Charon (ที่เดิมทุ้มลึกมาก) ให้มีความคมชัด สุขุม และโปร่งขึ้นสไตล์ J.A.R.V.I.S.
+    โดยไม่ต้องเปลี่ยนโมเดลเสียง:
+      1. Pitch & Cadence Lift (+4.2% / ~+0.7 semitones): ยกระดับเสียงจากเบสทุ้มลึกขึ้นมาเป็นโทนสุภาพบุรุษที่กระชับขึ้น
+      2. Chest De-Booming Filter (~140Hz High-Pass Shelf): ลดเสียงก้องทุ้มในลำคอ (Mud/Boominess) ให้เสียงใสสะอาด
+      3. Presence & Articulation Boost (2.5–6kHz High-Shelf): เพิ่มความคมชัดของพยัญชนะและปลายเสียง
+      4. Subtle Stark HUD Micro-Resonance (6.5ms early reflection 5.5%): เพิ่มมิติเสียงผ่านระบบ HUD บางๆ
+    """
+    if not wav_bytes or wav_bytes[:4] != b"RIFF":
+        return wav_bytes
+    if (os.getenv("JARVIS_GEMINI_TONE_SHAPING", "1") or "1").strip().lower() in ("0", "false", "off", "no"):
+        return wav_bytes
+
+    try:
+        import numpy as np
+
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nch = wf.getnchannels()
+            sw = wf.getsampwidth()
+            sr = wf.getframerate()
+            raw_pcm = wf.readframes(wf.getnframes())
+
+        if sw != 2 or nch not in (1, 2) or sr <= 0 or len(raw_pcm) < 400:
+            return wav_bytes
+
+        usable = len(raw_pcm) - (len(raw_pcm) % (2 * nch))
+        arr = np.frombuffer(raw_pcm[:usable], dtype=np.int16).astype(np.float32)
+        if nch == 2:
+            arr = arr.reshape(-1, 2).mean(axis=1)
+
+        if arr.size < 200:
+            return wav_bytes
+
+        # 1. Subtle Pitch & Cadence Lift (default 1.042 = +4.2%)
+        pf = pitch_factor
+        if pf is None:
+            try:
+                pf = float(os.getenv("JARVIS_GEMINI_PITCH_FACTOR", "1.042"))
+            except ValueError:
+                pf = 1.042
+        pf = max(0.92, min(1.15, pf))
+
+        if abs(pf - 1.0) > 1e-3:
+            src_len = arr.size
+            dst_len = max(1, int(round(src_len / pf)))
+            src_x = np.arange(src_len, dtype=np.float32)
+            dst_x = np.linspace(0.0, float(src_len - 1), dst_len, dtype=np.float32)
+            sig = np.interp(dst_x, src_x, arr)
+        else:
+            sig = arr
+
+        # 2. Chest De-Booming Filter: subtract smoothed low-bass envelope (~140 Hz moving window)
+        win = max(3, int(round(sr / 180.0)))
+        if sig.size > win * 2 and deboom_strength > 0:
+            kernel = np.ones(win, dtype=np.float32) / float(win)
+            low_bass = np.convolve(sig, kernel, mode="same")
+            sig = sig - (deboom_strength * low_bass)
+
+        # 3. High-Mid Presence & Clarity Boost (first-difference high-shelf)
+        if presence_boost > 0 and sig.size > 4:
+            high_diff = np.empty_like(sig)
+            high_diff[0] = 0.0
+            high_diff[1:] = sig[1:] - sig[:-1]
+            sig = sig + (presence_boost * high_diff)
+
+        # 4. Subtle Stark HUD Micro-Resonance (6.5 ms short early reflection)
+        delay_samples = max(1, int(round(sr * 0.0065)))
+        if hud_ambience > 0 and sig.size > delay_samples + 10:
+            delayed = np.zeros_like(sig)
+            delayed[delay_samples:] = sig[:-delay_samples]
+            sig = (1.0 - hud_ambience * 0.4) * sig + (hud_ambience * delayed)
+
+        # 5. Gentle Peak Guard / Soft Limiter
+        peak = float(np.max(np.abs(sig))) if sig.size else 0.0
+        if peak > 30500.0:
+            sig = sig * (30500.0 / peak)
+
+        pcm_out = np.clip(np.rint(sig), -32768, 32767).astype(np.int16)
+        out_buf = io.BytesIO()
+        with wave.open(out_buf, "wb") as wf_out:
+            wf_out.setnchannels(1)
+            wf_out.setsampwidth(2)
+            wf_out.setframerate(sr)
+            wf_out.writeframes(pcm_out.tobytes())
+        return out_buf.getvalue()
+    except Exception as exc:
+        logger.debug(f"TTS: Vocal tone shaper bypassed ({exc})")
+        return wav_bytes
 
 try:
     from dynamic_island import send_to_island
@@ -723,15 +893,16 @@ class AudioPlayer:
 
 class TTSModule:
     """
-    แปลงข้อความเป็นเสียงพูดผ่าน edge-tts (Microsoft Neural Voice)
-    
-    Voice Default: th-TH-NiwatNeural (เสียงชาย ภาษาไทย คุณภาพสูง)
-    Alternative:   th-TH-PremwadeeNeural (เสียงหญิง ภาษาไทย)
+    แปลงข้อความเป็นเสียงพูดโดยใช้ Gemini Native TTS เป็นเครื่องยนต์หลัก
+    พร้อมระบบสลับสำรองอัตโนมัติ (Fallback Chain):
+        1. Gemini Native TTS (Charon / gemini-3.8-flash-lite-tts -> gemini-2.5-flash-preview-tts -> gemini-3.8-flash-tts)
+        2. Microsoft Edge-TTS (th-TH-NiwatNeural)
+        3. Offline pyttsx3 (กรณีออฟไลน์สมบูรณ์)
     
     Design:
-        - สร้างเสียงแบบ Async (edge-tts เป็น asyncio-based)
-        - ส่ง file path ให้ AudioPlayer จัดคิวเล่นต่อ
-        - ตัวเองไม่บล็อก Pipeline — เพียงแค่ generate และส่งต่อ
+        - รองรับทั้ง inline WAV (b"RIFF") และ raw PCM L16 (audio/L16;codec=pcm;rate=24000)
+        - ห้ามใส่ systemInstruction ใน payload ของ Gemini TTS เด็ดขาด (ป้องกัน HTTP 400)
+        - ส่ง file path (.wav หรือ .mp3) ให้ AudioPlayer จัดคิวเล่นต่อและลบทิ้งหลังเล่นจบ
     """
 
     def __init__(
@@ -741,22 +912,59 @@ class TTSModule:
         pitch: str = "+0Hz",
         volume: str = "+0%",
         audio_player: Optional[AudioPlayer] = None,
+        gemini_voice: Optional[str] = None,
+        provider: Optional[str] = None,
     ) -> None:
         """
         Args:
-            voice: เสียงที่ใช้ (ดูรายการทั้งหมด: edge-tts --list-voices)
-            rate: ความเร็วในการพูด เช่น "+10%" เร็วขึ้น 10%, "-10%" ช้าลง
-            pitch: ระดับความทุ้ม/แหลม เช่น "-5Hz" ทุ้มลง, "+5Hz" แหลมขึ้น
-            volume: ระดับเสียง เช่น "+50%" ดังขึ้น
+            voice: เสียงสำรองสำหรับ edge-tts (default: th-TH-NiwatNeural)
+            rate: ความเร็วในการพูดสำหรับ edge-tts เช่น "+10%", "-10%"
+            pitch: ระดับความทุ้ม/แหลมสำหรับ edge-tts เช่น "-5Hz", "+5Hz"
+            volume: ระดับเสียงสำหรับ edge-tts เช่น "+50%"
             audio_player: instance ของ AudioPlayer (ถ้าไม่ส่งมา จะสร้างใหม่)
+            gemini_voice: ชื่อเสียง Gemini Native TTS (default อ่านจาก JARVIS_GEMINI_TTS_VOICE หรือ "Charon")
+            provider: "gemini" หรือ "edge" (default อ่านจาก JARVIS_VOICE_TTS_PROVIDER หรือ "gemini")
         """
         self.voice = voice
         self.rate = rate
         self.pitch = pitch
         self.volume = volume
+        self._explicit_gemini_voice = gemini_voice
+        self._explicit_provider = provider
         self._player = audio_player or AudioPlayer()
         self._is_generating: bool = False
-        logger.info(f"TTS: Initialized (Voice={voice}, Rate={rate}, Pitch={pitch})")
+        logger.info(
+            f"TTS: Initialized (Provider={self.tts_provider}, GeminiVoice={self.gemini_voice}, "
+            f"EdgeFallbackVoice={voice}, Rate={rate}, Pitch={pitch})"
+        )
+
+    @property
+    def tts_provider(self) -> str:
+        if self._explicit_provider:
+            return self._explicit_provider.strip().lower()
+        return (os.getenv("JARVIS_VOICE_TTS_PROVIDER", "gemini") or "gemini").strip().lower()
+
+    @property
+    def gemini_voice(self) -> str:
+        if self._explicit_gemini_voice:
+            return self._explicit_gemini_voice.strip()
+        return (os.getenv("JARVIS_GEMINI_TTS_VOICE", DEFAULT_GEMINI_TTS_VOICE) or DEFAULT_GEMINI_TTS_VOICE).strip()
+
+    @property
+    def gemini_models(self) -> Tuple[str, ...]:
+        raw = os.getenv(
+            "JARVIS_GEMINI_TTS_MODELS",
+            ",".join(DEFAULT_GEMINI_TTS_MODELS),
+        )
+        models = tuple(m.strip() for m in (raw or "").split(",") if m.strip())
+        return models or DEFAULT_GEMINI_TTS_MODELS
+
+    @staticmethod
+    def _get_gemini_api_key() -> str:
+        key = (os.getenv("GEMINI_API_KEY") or "").strip().strip('"').strip("'")
+        if not key or key.upper().startswith("YOUR_") or "PLACEHOLDER" in key.upper():
+            return ""
+        return key
 
     @property
     def is_busy(self) -> bool:
@@ -782,7 +990,7 @@ class TTSModule:
 
     def speak(self, text: str) -> None:
         """
-        [Non-blocking] แปลงข้อความเป็น MP3 และส่งเข้าคิวเล่น
+        [Non-blocking] แปลงข้อความเป็นเสียงพูด (Gemini Native TTS -> edge-tts -> pyttsx3) และส่งเข้าคิวเล่น
         
         ฟังก์ชันนี้รันได้จาก Thread ใดก็ได้ ไม่ block Process หลัก
         
@@ -797,11 +1005,12 @@ class TTSModule:
             if not text:
                 return
 
-        if not HAS_EDGE_TTS:
-            logger.error("TTS: edge-tts not available. Cannot speak.")
+        if not HAS_EDGE_TTS and not self._get_gemini_api_key() and pyttsx3 is None:
+            logger.error("TTS: No TTS engine available (Gemini key missing, edge-tts & pyttsx3 unavailable).")
             return
 
         self._is_generating = True
+        self._player._stop_playback = False
         t = threading.Thread(
             target=self._generate_and_enqueue,
             args=(text.strip(),),
@@ -810,24 +1019,150 @@ class TTSModule:
         )
         t.start()
 
+    def _prepare_speech_text(self, text: str) -> str:
+        """
+        ล้าง Markdown, แปลงพจนานุกรมคำอ่านไทย, ลดคำลงท้ายซ้ำซ้อน และจัดจังหวะหายใจ
+        โดยไม่ใส่คำกำกับโทนเสียงปนลงไปในข้อความ
+        """
+        cleaned = self._clean_for_speech(text)
+        if not cleaned or not re.search(r"[\wก-๙]", cleaned):
+            return ""
+        phonetic = self._apply_phonetic_dictionary(cleaned)
+        deduped = dedupe_thai_polite_endings(phonetic)
+        prosody = self._natural_prosody_enhancer(deduped)
+        return prosody if (prosody and re.search(r"[\wก-๙]", prosody)) else ""
+
+    def _clean_text_for_speech(self, text: str) -> str:
+        """Alias ของ _prepare_speech_text สำหรับความเข้ากันได้กับโมดูลภายนอก"""
+        return self._prepare_speech_text(text)
+
+    def _synthesize_gemini_wav_bytes(self, spoken_text: str, timeout: float = 12.0) -> bytes:
+        """
+        เรียก Gemini Native TTS API ตามลำดับโมเดลใน JARVIS_GEMINI_TTS_MODELS
+        คืนค่า bytes ของไฟล์ .wav ที่พร้อมเล่น หรือ b"" หากไม่สำเร็จเพื่อตกไปใช้ edge-tts
+        """
+        if self.tts_provider == "edge":
+            return b""
+        gkey = self._get_gemini_api_key()
+        if not gkey or not spoken_text or requests is None:
+            return b""
+
+        # ห้ามใส่ systemInstruction เด็ดขาด เพราะ gemini-3.8-flash-lite-tts จะคืน HTTP 400 INVALID_ARGUMENT
+        payload: Dict[str, Any] = {
+            "contents": [{"parts": [{"text": spoken_text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": self.gemini_voice or DEFAULT_GEMINI_TTS_VOICE}
+                    }
+                },
+            },
+        }
+
+        for model in self.gemini_models:
+            if not self._is_generating and getattr(self._player, "_stop_playback", False):
+                return b""
+            try:
+                resp = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": gkey},
+                    json=payload,
+                    timeout=timeout,
+                )
+                if resp.status_code == 200:
+                    data = resp.json() or {}
+                    cands = data.get("candidates") or []
+                    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+                    for part in parts:
+                        inline = part.get("inlineData") or {}
+                        b64_data = inline.get("data") or ""
+                        if b64_data:
+                            raw_audio = base64.b64decode(b64_data)
+                            mime_type = str(inline.get("mimeType") or "")
+                            wav_bytes = gemini_audio_bytes_to_wav_bytes(raw_audio, mime_type)
+                            if wav_bytes and len(wav_bytes) > 44:
+                                wav_bytes = shape_jarvis_vocal_tone_wav_bytes(wav_bytes)
+                                logger.info(
+                                    f"TTS: ✨ Gemini Native TTS ({model}, voice={self.gemini_voice}, "
+                                    f"mime={mime_type or 'audio/wav'}) synthesized {len(wav_bytes)} bytes."
+                                )
+                                return wav_bytes
+                    logger.warning(f"TTS: Gemini {model} returned 200 but no inline audio data.")
+                else:
+                    logger.warning(f"TTS: Gemini {model} HTTP {resp.status_code}: {resp.text[:160]}")
+            except Exception as exc:
+                logger.warning(f"TTS: Gemini {model} request failed: {exc}")
+        return b""
+
+    def _synthesize_pyttsx3_to_wav(self, spoken_text: str, output_wav_path: str) -> bool:
+        """Offline fallback สุดท้ายด้วย pyttsx3 เมื่อทั้ง Gemini TTS และ edge-tts ใช้งานไม่ได้"""
+        if pyttsx3 is None or not spoken_text:
+            return False
+        try:
+            engine = pyttsx3.init()
+            engine.save_to_file(spoken_text, output_wav_path)
+            engine.runAndWait()
+            return os.path.exists(output_wav_path) and os.path.getsize(output_wav_path) > 100
+        except Exception as exc:
+            logger.warning(f"TTS: pyttsx3 offline fallback failed: {exc}")
+            return False
+
     def _generate_and_enqueue(self, text: str) -> None:
         """
         [Internal — runs in separate thread]
-        สร้าง Temp MP3 file จาก edge-tts แล้วส่งเข้า AudioPlayer Queue
+        1. ลองสร้างไฟล์ .wav จาก Gemini Native TTS ก่อน
+        2. หากติดโควตา / ล้มเหลว / ตั้งค่าเป็น edge -> ตกกลับไปสร้างไฟล์ .mp3 จาก edge-tts (th-TH-NiwatNeural)
+        3. หากออฟไลน์สมบูรณ์ -> ตกกลับไปใช้ pyttsx3
+        แล้วส่งเข้า AudioPlayer Queue
         """
         temp_path = ""
         try:
-            fd, temp_path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
-            os.close(fd)
+            spoken = self._prepare_speech_text(text)
+            if not spoken:
+                return
 
-            asyncio.run(self._async_generate(text, temp_path))
-
-            if os.path.exists(temp_path) and os.path.getsize(temp_path) > 100:
-                logger.info(f"TTS: ✅ Generated audio ({os.path.getsize(temp_path)} bytes) → enqueuing...")
+            # 1. Primary: Gemini Native TTS (.wav)
+            wav_bytes = self._synthesize_gemini_wav_bytes(spoken)
+            if wav_bytes:
+                if not self._is_generating or getattr(self._player, "_stop_playback", False):
+                    return
+                fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="jarvis_tts_gemini_")
+                with os.fdopen(fd, "wb") as wf:
+                    wf.write(wav_bytes)
                 self._player.enqueue(temp_path, delete_after_play=True)
-            else:
-                logger.error("TTS: Generated file is empty or missing.")
+                return
+
+            # 2. Secondary Fallback: Microsoft Edge-TTS (.mp3)
+            if HAS_EDGE_TTS:
+                fd, temp_path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
+                os.close(fd)
+                asyncio.run(self._async_generate(spoken, temp_path, already_cleaned=True))
+                if not self._is_generating or getattr(self._player, "_stop_playback", False):
+                    self._cleanup(temp_path)
+                    return
+                if os.path.exists(temp_path) and os.path.getsize(temp_path) > 100:
+                    logger.info(f"TTS: ✅ Edge-TTS fallback generated ({os.path.getsize(temp_path)} bytes) → enqueuing...")
+                    self._player.enqueue(temp_path, delete_after_play=True)
+                    return
                 self._cleanup(temp_path)
+                temp_path = ""
+
+            # 3. Last-resort Offline Fallback: pyttsx3 (.wav)
+            if pyttsx3 is not None:
+                fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="jarvis_tts_offline_")
+                os.close(fd)
+                if self._synthesize_pyttsx3_to_wav(spoken, temp_path):
+                    if not self._is_generating or getattr(self._player, "_stop_playback", False):
+                        self._cleanup(temp_path)
+                        return
+                    logger.info(f"TTS: ✅ Offline pyttsx3 fallback generated ({os.path.getsize(temp_path)} bytes) → enqueuing...")
+                    self._player.enqueue(temp_path, delete_after_play=True)
+                    return
+                self._cleanup(temp_path)
+                temp_path = ""
+
+            logger.error("TTS: All TTS engines (Gemini, edge-tts, pyttsx3) failed to generate audio.")
 
         except Exception as e:
             logger.error(f"TTS: Generation failed — {e}", exc_info=True)
@@ -1522,6 +1857,106 @@ class TTSModule:
             "คอร์ด f": "คอร์ด เอฟ", "คอร์ด g": "คอร์ด จี", "คอร์ด a": "คอร์ด เอ", "คอร์ด b": "คอร์ด บี",
             "chord c": "คอร์ด ซี", "chord d": "คอร์ด ดี", "chord e": "คอร์ด อี",
             "chord f": "คอร์ด เอฟ", "chord g": "คอร์ด จี", "chord a": "คอร์ด เอ", "chord b": "คอร์ด บี",
+
+            # --- SANIOR’s 9¾ Universe (Harry Potter / Marvel / Death Note / Discord) ---
+            "stark tower": "สตาร์คทาวเวอร์", "founder": "ฟาวเดอร์", "headmaster": "เฮดมาสเตอร์",
+            "daily prophet": "เดลี่พรอเฟ็ต", "sorting hat": "ซอร์ตติ้งแฮต",
+            "hogwarts": "ฮอกวอตส์", "harry potter": "แฮร์รี่ พอตเตอร์", "gryffindor": "กริฟฟินดอร์",
+            "slytherin": "สลิธีริน", "ravenclaw": "เรเวนคลอ", "hufflepuff": "ฮัฟเฟิลพัฟ",
+            "hermione": "เฮอร์ไมโอนี่", "ron weasley": "รอน วีสลีย์", "dumbledore": "ดัมเบิลดอร์",
+            "voldemort": "โวลเดอมอร์", "snape": "สเนป", "quidditch": "ควิดดิช",
+            "patronus": "แพโทรนัส", "horcrux": "ฮอร์ครักซ์", "azkaban": "อัซคาบัน",
+            "death note": "เดธโน้ต", "light yagami": "ไลท์ ยางามิ", "ryuk": "ลุค",
+            "kira": "คิระ", "shinigami": "ชินิกามิ", "mello": "เมลโล่",
+            "misa amane": "มิสะ อามาเนะ", "rem": "เรม",
+            "tony stark": "โทนี่ สตาร์ค", "steve rogers": "สตีฟ โรเจอร์ส", "captain america": "กัปตันอเมริกา",
+            "thor": "ธอร์", "hulk": "ฮัลค์", "spider-man": "สไปเดอร์แมน", "spiderman": "สไปเดอร์แมน",
+            "doctor strange": "ด็อกเตอร์สเตรนจ์", "thanos": "ธานอส", "ultron": "อัลตรอน", "wakanda": "วากานด้า",
+            "voice channel": "วอยซ์แชนเนล", "slash command": "สแลชคอมมานด์", "slash commands": "สแลชคอมมานด์",
+            "embed": "เอมเบด", "nitro": "ไนโตร", "moderator": "มอดเดอเรเตอร์",
+            "ggwp": "จีจีดับเบิลยูพี", "ez": "อีซี่", "nt": "เอ็นที", "gj": "จีเจ", "wp": "ดับเบิลยูพี",
+            "brb": "บีอาร์บี", "troll": "โทรลล์", "toxic": "ท็อกซิก", "grief": "กรีฟ", "griefer": "กรีฟเฟอร์",
+
+            # --- Modern AI & Dev Tools ---
+            "openai": "โอเพนเอไอ", "grok": "กร็อก", "xai": "เอ็กซ์เอไอ",
+            "anthropic": "แอนโทรปิก", "perplexity ai": "เพอร์เพล็กซิตีเอไอ",
+            "gemini 2.5 flash": "เจมินายสองจุดห้าแฟลช", "gemini 2.5 pro": "เจมินายสองจุดห้าโปร", "gemini 2.0": "เจมินายสองจุดศูนย์",
+            "gpt-5": "จีพีทีไฟฟ์", "gpt-4.1": "จีพีทีโฟร์จุดวัน", "gpt-4.5": "จีพีทีโฟร์จุดไฟฟ์",
+            "gpt-oss": "จีพีทีโอเอสเอส", "gpt oss": "จีพีทีโอเอสเอส",
+            "claude 4": "คล็อดโฟร์", "claude sonnet": "คล็อดซอนเนต", "claude opus": "คล็อดโอปุส",
+            "claude haiku": "คล็อดไฮกุ", "claude code": "คล็อดโค้ด",
+            "cursor": "เคอร์เซอร์", "windsurf": "วินด์เซิร์ฟ", "antigravity": "แอนติกราวิตี",
+            "copilot": "โคไพลอต", "github copilot": "กิตฮับโคไพลอต", "mcp": "เอ็มซีพี",
+            "replit": "เรปลิต", "lovable": "เลิฟเวอเบิล", "v0": "วีซีโร่", "sandbox": "แซนด์บ็อกซ์",
+
+            # --- Crypto, Finance & Hardware Specs ---
+            "bitcoin": "บิตคอยน์", "btc": "บีทีซี", "eth": "อีทีเอช", "ethereum": "อีเธอเรียม",
+            "solana": "โซลานา", "bnb": "บีเอ็นบี", "xrp": "เอ็กซ์อาร์พี", "dogecoin": "โดจคอยน์",
+            "crypto": "คริปโต", "cryptocurrency": "คริปโตเคอร์เรนซี", "blockchain": "บล็อกเชน",
+            "usdt": "ยูเอสดีที", "usdc": "ยูเอสดีซี", "usd": "ยูเอสดี", "thb": "บาท",
+            "binance": "ไบแนนซ์", "bitkub": "บิทคับ", "nasdaq": "แนสแด็ก",
+            "dow jones": "ดาวโจนส์", "s&p 500": "เอสแอนด์พีห้าร้อย", "sp500": "เอสแอนด์พีห้าร้อย",
+            "vram": "วีแรม", "nvme": "เอ็นวีเอ็มอี", "m.2": "เอ็มดอททู", "pcie": "พีซีไออี",
+            "ddr4": "ดีดีอาร์โฟร์", "ddr5": "ดีดีอาร์ไฟฟ์", "am5": "เอเอ็มไฟฟ์",
+            "rtx 4090": "อาร์ทีเอ็กซ์สี่ศูนย์เก้าศูนย์", "rtx 4080": "อาร์ทีเอ็กซ์สี่ศูนย์แปดศูนย์",
+            "rtx 4070": "อาร์ทีเอ็กซ์สี่ศูนย์เจ็ดศูนย์", "rtx 4060": "อาร์ทีเอ็กซ์สี่ศูนย์หกศูนย์",
+            "rtx 5090": "อาร์ทีเอ็กซ์ห้าศูนย์เก้าศูนย์", "rtx 5080": "อาร์ทีเอ็กซ์ห้าศูนย์แปดศูนย์",
+            "rtx 5070": "อาร์ทีเอ็กซ์ห้าศูนย์เจ็ดศูนย์",
+
+            # --- Gaming Platforms, Famous Games & Esports ---
+            "epic games": "อีปิกเกมส์", "riot games": "ไรออตเกมส์", "riot": "ไรออต",
+            "vanguard": "แวนการ์ด", "blizzard": "บลิซซาร์ด", "battle.net": "แบตเทิลเน็ต",
+            "ubisoft": "ยูบิซอฟต์", "xbox game pass": "เอ็กซ์บ็อกซ์เกมพาส", "game pass": "เกมพาส",
+            "nintendo switch": "นินเทนโดสวิตช์", "ps5": "พีเอสไฟฟ์", "ps4": "พีเอสโฟร์", "steam deck": "สตีมเด็ค",
+            "cs2": "ซีเอสทู", "csgo": "ซีเอสโก", "cs:go": "ซีเอสโก",
+            "counter-strike": "เคาน์เตอร์สไตรก์", "counter strike 2": "เคาน์เตอร์สไตรก์ทู",
+            "marvel rivals": "มาร์เวลไรวัลส์", "rainbow six": "เรนโบว์ซิกซ์", "rainbow six siege": "เรนโบว์ซิกซ์ซีจ", "r6": "อาร์ซิกซ์",
+            "escape from tarkov": "เอสเคปฟรอมทาร์คอฟ", "tarkov": "ทาร์คอฟ", "delta force": "เดลต้าฟอร์ซ",
+            "helldivers": "เฮลล์ไดเวอร์ส", "helldivers 2": "เฮลล์ไดเวอร์สทู", "the finals": "เดอะไฟนอลส์",
+            "warframe": "วอร์เฟรม", "destiny 2": "เดสทินีทู", "battlefield": "แบตเทิลฟิลด์", "halo": "เฮโล",
+            "arena of valor": "อารีนาออฟแวลอร์", "aov": "เอโอวี", "tft": "ทีเอฟที", "teamfight tactics": "ทีมไฟต์แทคติกส์",
+            "mobile legends": "โมบายล์เลเจนดส์", "mlbb": "เอ็มแอลบีบี", "hok": "เอชโอเค", "honor of kings": "ออเนอร์ออฟคิงส์",
+            "wild rift": "ไวลด์ริฟต์", "starcraft": "สตาร์คราฟต์",
+            "hogwarts legacy": "ฮอกวอตส์เลกาซี", "black myth wukong": "แบล็กมิธอู๋คง", "wukong": "อู๋คง",
+            "palworld": "พาลเวิลด์", "baldur's gate 3": "บอลเดอร์สเกตทรี", "baldurs gate 3": "บอลเดอร์สเกตทรี",
+            "witcher 3": "วิชเชอร์ทรี", "the witcher": "เดอะวิชเชอร์",
+            "red dead redemption": "เรดเดดรีเดมป์ชัน", "rdr2": "อาร์ดีอาร์ทู", "skyrim": "สกายริม",
+            "god of war": "ก๊อดออฟวอร์", "spider-man 2": "สไปเดอร์แมนทู", "sekiro": "เซกิโระ",
+            "dark souls": "ดาร์กโซลส์", "bloodborne": "บลัดบอร์น", "ghost of tsushima": "โกสต์ออฟสึชิมะ",
+            "elden ring nightreign": "เอลเดนริงไนต์เรน", "monster hunter wilds": "มอนสเตอร์ฮันเตอร์ไวลด์ส",
+            "path of exile": "พาทออฟเอกซ์ไซล์", "poe2": "พีโออีทู", "hollow knight": "ฮอลโลว์ไนท์", "hades": "เฮดีส",
+            "zenless zone zero": "เซนเลสโซนซีโร่", "zzz": "แซดแซดแซด", "wuthering waves": "วูเธอริงเวฟส์", "honkai": "ฮงไก",
+            "gta online": "จีทีเอออนไลน์", "fivem": "ไฟฟ์เอ็ม", "terraria": "เทอร์ราเรีย", "stardew valley": "สตาร์ดิวแวลเลย์",
+            "roblox studio": "โรบล็อกซ์สตูดิโอ", "lethal company": "ลีธัลคอมปานี", "phasmophobia": "ฟาสโมโฟเบีย",
+            "dead by daylight": "เดดบายเดย์ไลท์", "dbd": "ดีบีดี", "left 4 dead": "เลฟต์โฟร์เดด", "l4d2": "แอลโฟร์ดีทู",
+            "among us": "อะมังอัส", "fall guys": "ฟอลกายส์", "overcooked": "โอเวอร์คุกด์", "it takes two": "อิทเทกส์ทู",
+            "ark": "อาร์ก", "subnautica": "ซับนอติกา", "the forest": "เดอะฟอเรสต์", "sons of the forest": "ซันส์ออฟเดอะฟอเรสต์",
+            "ea fc": "อีเอเอฟซี", "fc 26": "เอฟซียี่สิบหก", "fc 25": "เอฟซียี่สิบห้า", "fc 24": "เอฟซียี่สิบสี่",
+            "fifa": "ฟีฟ่า", "efootball": "อีฟุตบอล", "rocket league": "ร็อกเก็ตลีก",
+            "forza horizon": "ฟอร์ซาฮอไรซัน", "gran turismo": "แกรนทูริสโม", "osu": "โอสุ",
+            "identity v": "ไอเดนทิตีไฟฟ์", "pubg mobile": "พับจีโมบายล์",
+
+            # --- Valorant Weapons, Ranks, Maps, Agents & Callouts ---
+            "vandal": "แวนเดิล", "phantom": "แฟนทอม", "sheriff": "เชอริฟฟ์", "spectre": "สเปกเตอร์",
+            "guardian": "การ์เดียน", "odin": "โอดิน", "marshal": "มาร์แชล", "outlaw": "เอาต์ลอว์",
+            "classic": "คลาสสิก", "ghost": "โกสต์", "judge": "จัดจ์", "bulldog": "บูลด็อก",
+            "radiant": "เรเดียนต์", "immortal": "อิมมอร์ทัล", "ascendant": "แอสเซนแดนต์",
+            "diamond": "ไดมอนด์", "platinum": "แพลตตินัม", "silver": "ซิลเวอร์", "bronze": "บรอนซ์",
+            "duelist": "ดูเอลลิสต์", "initiator": "อินิชิเอเตอร์", "sentinel": "เซนติเนล",
+            "eco": "อีโค", "eco round": "อีโคราวด์", "force buy": "ฟอร์ซบาย",
+            "spike": "สไปก์", "defuse": "ดิฟิวส์", "plant": "แพลนต์",
+            "one tap": "วันแทป", "flick": "ฟลิก", "spray": "สเปรย์", "wallbang": "วอลล์แบง",
+            "retake": "รีเทก", "peek": "พีก", "jiggle peek": "จิกเกิลพีก",
+            "crosshair": "ครอสแฮร์", "valorant point": "วาโลแรนต์พอยต์", "vp": "วีพี",
+            "ascent": "แอสเซ็นต์", "bind": "บายด์", "haven": "เฮเว่น", "split": "สะปลิต",
+            "icebox": "ไอซ์บ็อกซ์", "breeze": "บรีส", "fracture": "แฟร็กเชอร์", "pearl": "เพิร์ล",
+            "lotus": "โลตัส", "sunset": "ซันเซ็ต", "abyss": "อาบิส", "corrode": "คอร์โรด",
+            "jett": "เจตต์", "reyna": "เรย์น่า", "raze": "เรซ", "neon": "นีออน",
+            "yoru": "โยรุ", "iso": "ไอโซ", "clove": "โคลฟ", "omen": "โอเมน",
+            "brimstone": "บริมสโตน", "viper": "ไวเปอร์", "astra": "แอสตร้า", "sova": "โซว่า",
+            "skye": "สกาย", "fade": "เฟด", "gekko": "เก็กโกะ", "breach": "บรีช",
+            "sage": "เซจ", "cypher": "ไซเฟอร์", "killjoy": "คิลจอย", "chamber": "แชมเบอร์",
+            "deadlock": "เดดล็อก", "vyse": "ไวส์", "tejo": "เทโฮ", "waylay": "เวย์เลย์",
         }
 
         if not hasattr(self, '_phonetic_pattern') or self._phonetic_pattern is None:
@@ -1554,7 +1989,7 @@ class TTSModule:
         text = re.sub(r'\[.*?\]', '', text)
         
         # 3. ลบ Markdown formatting: #, *, _, ~, |, >, bullets (•, ●, ▪, ▫, -, +)
-        text = re.sub(r'^[#*>\-•●▪▫+\d.]+\s*', ' ', text, flags=re.MULTILINE)
+        text = re.sub(r'^\s*(?:[#>•●▪▫]+|[-*+]\s|\d+[.)]\s)\s*', ' ', text, flags=re.MULTILINE)
         text = re.sub(r'[*_~|•●▪▫]+', ' ', text)
         
         # 4. ลบวงเล็บและเครื่องหมายคำพูด ไม่ให้อ่านชื่อเครื่องหมาย
@@ -1580,47 +2015,55 @@ class TTSModule:
 
     def _natural_prosody_enhancer(self, text: str) -> str:
         """
-        ปรับปรุงจังหวะการหายใจและการเว้นวรรคให้เป็นธรรมชาติสำหรับภาษาไทย
-        แทรกจังหวะพักสั้นๆ (comma) เฉพาะหลังคำลงท้ายประโยคหลักที่มีข้อความตามหลัง
-        เพื่อให้อ่านลื่นไหลเหมือนมนุษย์พูดจริง ไม่เว้นจังหวะกระตุกพร่ำเพรื่อ
+        ปรับปรุงจังหวะการหายใจและการเว้นวรรคให้เป็นธรรมชาติสำหรับภาษาไทยบน Gemini Native TTS & Edge-TTS:
+        1. ลดคำลงท้ายสุภาพที่ซ้ำซ้อน (dedupe_thai_polite_endings)
+        2. หลีกเลี่ยงการแทรกเครื่องหมายลูกน้ำ (,) หลังคำว่า 'ครับเจ้านาย' / 'ครับท่าน'
+           เพราะโมเดล Multilingual TTS จะตีความ ',' เป็น Continuation Rise (เชิดหางเสียงคำว่า 'นาย' ขึ้นสูงแบบฝรั่ง)
+        3. ใช้การเว้นวรรคภาษาไทยแทนลูกน้ำคั่นอนุประโยค และเว้นจังหวะสั้นหน้าคำเรียก 'เจ้านาย'
+           เพื่อแยกเสียงตรีของ 'ครับ' ไม่ให้ดึงวรรณยุกต์สามัญของคำว่า 'นาย' เหินขึ้นสูง
         """
         if not text:
             return ""
-        import re
-        # แทรก comma หลังคำลงท้ายวลีหลักเฉพาะเมื่อมีประโยคอื่นตามหลัง
-        clause_break_patterns = [
-            r'(ครับเจ้านาย|ครับท่าน|ครับผม|เรียบร้อยครับ)(?![,\.\?!…\s]*$)\s+',
-        ]
-        for p in clause_break_patterns:
-            text = re.sub(p, r'\1, ', text)
+        text = dedupe_thai_polite_endings(text)
 
-        # ลบ comma ซ้ำซ้อน หรือ comma หัว/ท้ายประโยค
-        text = re.sub(r'\s*,\s*(?:,\s*)+', ', ', text)
-        text = re.sub(r'^\s*,\s*', '', text)
-        text = re.sub(r'\s*,\s*$', '', text)
-        text = re.sub(r'\s+', ' ', text).strip()
+        # แทนที่ลูกน้ำ (,) คั่นกลางประโยคภาษาไทยด้วยช่องว่างธรรมชาติ เพื่อไม่ให้ Gemini TTS เชิดหางเสียง (Continuation Rise)
+        text = re.sub(r"\s*,\s*", " ", text)
+
+        # หากลงท้ายประโยคคำถามด้วย '...ไหมครับเจ้านาย' ให้ย้าย 'ครับ' ไปปิดท้ายหลัง 'เจ้านาย' ('...ไหม เจ้านายครับ')
+        # เพื่อไม่ให้พยางค์สุดท้ายของประโยคคำถามเป็นสระเสียงยาว '-าย' ที่โมเดลชอบดึงหางเสียงเหินขึ้น
+        text = re.sub(
+            r"(ไหม|มั้ย|หรือเปล่า|หรือไม่|ดีไหม|ได้ไหม)\s*(?:นะครับ|ครับ)\s*เจ้านาย\s*$",
+            r"\1 เจ้านายครับ",
+            text,
+        )
+
+        # แยกจังหวะคำว่า 'ครับเจ้านาย' / 'นะครับเจ้านาย' ที่อยู่กลางประโยคเป็น 'ครับ เจ้านาย'
+        text = re.sub(r"(นะครับ|ครับผม|ครับ)เจ้านาย", r"\1 เจ้านาย", text)
+
+        text = re.sub(r"\s+", " ", text).strip()
         return text
 
-    async def _async_generate(self, text: str, output_path: str) -> None:
+    async def _async_generate(self, text: str, output_path: str, already_cleaned: bool = False) -> None:
         """
         [Async Internal] เรียก edge-tts API จริงๆ และบันทึกเป็นไฟล์
 
         Args:
             text: ข้อความที่จะแปลงเป็นเสียง
             output_path: พาทที่จะบันทึก MP3
+            already_cleaned: True หากข้อความผ่าน _prepare_speech_text มาแล้ว
         """
-        import re
-        text = self._clean_for_speech(text)
-        text = self._apply_phonetic_dictionary(text)
-        text = self._natural_prosody_enhancer(text)
+        if not already_cleaned:
+            text = self._prepare_speech_text(text)
         if not text or not re.search(r'[\wก-๙]', text):
             return
+        if not HAS_EDGE_TTS:
+            raise RuntimeError("edge-tts is not installed")
         for attempt in range(2):
             try:
                 communicate = edge_tts.Communicate(text, self.voice, rate=self.rate, volume=self.volume, pitch=self.pitch)
                 await communicate.save(output_path)
                 return
-            except Exception as e:
+            except Exception:
                 if attempt == 1:
                     raise
                 await asyncio.sleep(0.5)
@@ -1629,9 +2072,11 @@ class TTSModule:
         """
         [Non-blocking] รับ Generator จาก LLM Stream แปลงเป็นเสียงทันทีแบบ Chunk-by-chunk
         """
-        if not HAS_EDGE_TTS:
+        if not HAS_EDGE_TTS and not self._get_gemini_api_key() and pyttsx3 is None:
             return
             
+        self._is_generating = True
+        self._player._stop_playback = False
         t = threading.Thread(
             target=self._generate_stream_and_enqueue,
             args=(text_generator,),
@@ -1641,10 +2086,14 @@ class TTSModule:
         t.start()
 
     def _generate_stream_and_enqueue(self, text_generator) -> None:
-        asyncio.run(self._async_generate_stream(text_generator))
+        try:
+            asyncio.run(self._async_generate_stream(text_generator))
+        finally:
+            self._is_generating = False
 
     async def _async_generate_stream(self, text_generator) -> None:
         import inspect
+        self._is_generating = True
         try:
             sem = asyncio.Semaphore(3)
             ordered: "asyncio.Queue" = asyncio.Queue()
@@ -1661,6 +2110,9 @@ class TTSModule:
                         logger.error(f"TTS Stream chunk failed: {e}")
                         continue
                     for temp_path in temp_paths:
+                        if getattr(self._player, "_stop_playback", False):
+                            self._cleanup(temp_path)
+                            continue
                         if temp_path and os.path.exists(temp_path) and os.path.getsize(temp_path) > 100:
                             self._player.enqueue(temp_path, delete_after_play=True)
                         else:
@@ -1669,7 +2121,7 @@ class TTSModule:
             consumer_task = asyncio.ensure_future(consumer())
 
             def submit(chunk):
-                if chunk:
+                if chunk and not getattr(self._player, "_stop_playback", False):
                     sentence = chunk.strip()
                     if sentence:
                         ordered.put_nowait(asyncio.ensure_future(
@@ -1678,9 +2130,13 @@ class TTSModule:
             try:
                 if inspect.isasyncgen(text_generator):
                     async for chunk in text_generator:
+                        if getattr(self._player, "_stop_playback", False):
+                            break
                         submit(chunk)
                 else:
                     for chunk in text_generator:
+                        if getattr(self._player, "_stop_playback", False):
+                            break
                         submit(chunk)
             finally:
                 ordered.put_nowait(None)
@@ -1688,29 +2144,60 @@ class TTSModule:
 
         except Exception as e:
             logger.error(f"TTS Stream failed: {e}")
+        finally:
+            self._is_generating = False
 
     async def _process_chunk_return_paths(self, text: str, sem: asyncio.Semaphore) -> list[str]:
-        """สังเคราะห์เสียง 1 ก้อนข้อความ = 1 request (คงน้ำเสียงต่อเนื่อง ไม่แตกเป็นคลิปย่อยตามภาษา)"""
-        import re
-
-        text = self._clean_for_speech(text)
-        if not text or not re.search(r'[\wก-๙]', text):
+        """สังเคราะห์เสียง 1 ก้อนข้อความ = 1 request (Gemini Native TTS เป็นหลัก พร้อมสลับสำรองไป edge-tts / pyttsx3)"""
+        spoken = self._prepare_speech_text(text)
+        if not spoken:
             return []
 
-        text = self._apply_phonetic_dictionary(text)
-        text = self._natural_prosody_enhancer(text)
         temp_path = None
         async with sem:
-            try:
-                fd, temp_path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
-                os.close(fd)
-                communicate = edge_tts.Communicate(text, self.voice, rate=self.rate, volume=self.volume, pitch=self.pitch)
-                await communicate.save(temp_path)
-                return [temp_path]
-            except Exception as e:
-                logger.error(f"TTS Chunk error: {e} (text={text[:30]!r})")
-                self._cleanup(temp_path)
+            if getattr(self._player, "_stop_playback", False):
                 return []
+
+            # 1. Primary: Gemini Native TTS (.wav)
+            try:
+                wav_bytes = await asyncio.to_thread(self._synthesize_gemini_wav_bytes, spoken)
+                if wav_bytes:
+                    if getattr(self._player, "_stop_playback", False):
+                        return []
+                    fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="jarvis_tts_gemini_")
+                    with os.fdopen(fd, "wb") as wf:
+                        wf.write(wav_bytes)
+                    return [temp_path]
+            except Exception as ge:
+                logger.warning(f"TTS Chunk Gemini error: {ge}, falling back to edge-tts")
+                self._cleanup(temp_path)
+                temp_path = None
+
+            # 2. Secondary Fallback: edge-tts (.mp3)
+            if HAS_EDGE_TTS:
+                try:
+                    fd, temp_path = tempfile.mkstemp(suffix=".mp3", prefix="jarvis_tts_")
+                    os.close(fd)
+                    communicate = edge_tts.Communicate(spoken, self.voice, rate=self.rate, volume=self.volume, pitch=self.pitch)
+                    await communicate.save(temp_path)
+                    return [temp_path]
+                except Exception as e:
+                    logger.error(f"TTS Chunk edge-tts error: {e} (text={spoken[:30]!r})")
+                    self._cleanup(temp_path)
+                    temp_path = None
+
+            # 3. Last-resort Offline Fallback: pyttsx3 (.wav)
+            if pyttsx3 is not None:
+                try:
+                    fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="jarvis_tts_offline_")
+                    os.close(fd)
+                    ok = await asyncio.to_thread(self._synthesize_pyttsx3_to_wav, spoken, temp_path)
+                    if ok:
+                        return [temp_path]
+                    self._cleanup(temp_path)
+                except Exception:
+                    self._cleanup(temp_path)
+            return []
 
     def _cleanup(self, path: str) -> None:
         """ลบไฟล์ชั่วคราวที่สร้างค้างไว้"""

@@ -274,4 +274,10 @@ def create_app() -> Flask:
     except Exception as e:
         logger.warning(f"[WEB_APP] Optional AgentOffice blueprint skipped: {e}")
 
+    try:
+        from modules.hologram_3d_studio import register_hologram_3d_routes
+        register_hologram_3d_routes(app)
+    except Exception as e:
+        logger.warning(f"[WEB_APP] Optional Hologram3DStudio blueprint skipped: {e}")
+
     return app

@@ -1178,14 +1178,15 @@ async function processTtsQueue() {
                 mainText = mainText.replace(match[0], "");
             }
             
-            mainText = mainText.replace(/\[SILENT_EXECUTION\]/g, "").trim();
-            if (!mainText) continue;
+            mainText = mainText.replace(/\[SILENT_EXECUTION\]/g, "").replace(/^[ \t]+|[ \t]+$/g, "");
+            if (!mainText || !mainText.trim()) continue;
+            const ttsClean = mainText.replace(/[#*`_~>-]+/g, ' ').replace(/\s+/g, ' ').trim();
 
             try {
                 response = await fetch('/tts', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: mainText })
+                    body: JSON.stringify({ text: ttsClean || mainText.trim() })
                 });
             } catch (e) {
                 console.error("TTS Stream Error:", e);
@@ -1217,13 +1218,14 @@ async function processTtsQueue() {
             let m;
             while ((m = hr.exec(nextItem.text)) !== null) { nextMainText = nextMainText.replace(m[0], ""); }
             if ((m = vr.exec(nextItem.text)) !== null) { nextMainText = nextMainText.replace(m[0], ""); }
-            nextMainText = nextMainText.replace(/\[SILENT_EXECUTION\]/g, "").trim();
+            nextMainText = nextMainText.replace(/\[SILENT_EXECUTION\]/g, "").replace(/^[ \t]+|[ \t]+$/g, "");
             
-            if (nextMainText) {
+            if (nextMainText && nextMainText.trim()) {
+                const nextTtsClean = nextMainText.replace(/[#*`_~>-]+/g, ' ').replace(/\s+/g, ' ').trim();
                 prefetchPromise = fetch('/tts', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ text: nextMainText })
+                    body: JSON.stringify({ text: nextTtsClean || nextMainText.trim() })
                 }).then(res => ({ item: nextItem, response: res, mainText: nextMainText })).catch(e => null);
             } else {
                 ttsQueue.unshift(nextItem); // put it back if it's just hologram
@@ -1263,6 +1265,32 @@ async function sendMessage(message = null, imageData = null) {
     }
 
     if (!text && !finalImage) return;
+
+    // ระบบตรวจจับคำสั่งภาษาไทยสำหรับห้องปฏิบัติการโฮโลแกรม 3 มิติ
+    const _lower3d = text.toLowerCase();
+    const _h3dIsOpen = typeof window.isHologram3DStudioOpen === 'function' && window.isHologram3DStudioOpen();
+    if (!finalImage && typeof window.toggleHologram3DStudio === 'function') {
+        if (_h3dIsOpen && /(?:ปิดโฮโลแกรม|ปิดห้องโฮโลแกรม|ปิด\s*3\s*มิติ|ปิด\s*3d|ออกจากโฮโลแกรม)/i.test(_lower3d)) {
+            await window.toggleHologram3DStudio(false);
+            return;
+        }
+        const _is3dStudioCmd = (
+            /(?:โฮโลแกรม\s*3\s*มิติ|โฮโลแกรม\s*3\s*d|ห้องโฮโลแกรม|เปิด\s*3\s*มิติ|เปิด\s*3d|แบบจำลอง\s*3\s*มิติ|โมเดล\s*3\s*มิติ|แยกชิ้นส่วน|แยกชิ้น|ถอดประกอบ|ประกอบกลับ|ดูทิศทางลม|แสดงทิศทางลม|ทิศทางลม|เต็มกำลัง|เร่งเครื่อง|ห้องเผาไหม้|เครื่องยนต์เจ็ท|เครื่องเจ็ท|เทอร์โบแฟน|เตาปฏิกรณ์อาร์ค|ดูการ์ดจอ|การ์ดจอ\s*rtx|เอ็กซเรย์|เอกซเรย์|สร้างโมเดล\s*3\s*มิติ|สร้างแบบจำลอง\s*3\s*มิติ|สร้างโดรน|สร้างแขนกล|3d hologram|rtx\s*5090)/i.test(_lower3d)
+            || (_h3dIsOpen && /(?:การ์ดจอ|ซีพียู|หม้อน้ำ|แรม|พาวเวอร์|เมนบอร์ด|เคส|พัดลม|ภาคจ่ายไฟ|ใบพัด|ปลอกหุ้ม|อัดลม|กังหัน|เทอร์ไบน์|ท่อขับไอพ่น|แท่นยึด|วงแหวน|ขดลวด|แกนสามเหลี่ยม|มือโฮโลแกรม|สลับมือ|รีเซ็ต|สร้าง|ออกแบบ|คอมพิวเตอร์|พีซี)/i.test(_lower3d))
+        );
+        if (_is3dStudioCmd) {
+            await window.toggleHologram3DStudio(true);
+            if (typeof window.sendHologram3DCommand === 'function') {
+                const _res3d = await window.sendHologram3DCommand(text);
+                try {
+                    if (typeof speak === 'function' && _res3d && _res3d.reply_th) {
+                        speak(_res3d.reply_th);
+                    }
+                } catch (_) {}
+            }
+            return;
+        }
+    }
 
     if (statusBar) statusBar.innerText = '';
     neuralCore.classList.remove('ha-error');
@@ -1359,15 +1387,18 @@ async function sendMessage(message = null, imageData = null) {
                             fullResponseBuffer += chunk;
 
                             if (/(?:\n|(?<=[.!?])\s+)/.test(chunk) || (chunk.includes(' ') && sentenceBuffer.length > 80)) {
-                                const trimmed = sentenceBuffer.trim();
-                                if (trimmed.length > 0) {
-                                    enqueueTtsChunk(trimmed + " ", textSpan);
+                                const cleanedChunk = sentenceBuffer.replace(/^[ \t]+|[ \t]+$/g, '');
+                                if (cleanedChunk.trim().length > 0) {
+                                    const suffix = cleanedChunk.endsWith('\n') ? '' : ' ';
+                                    enqueueTtsChunk(cleanedChunk + suffix, textSpan);
                                     sentenceBuffer = "";
                                 }
                             }
                         } else if (data.status === 'done') {
-                            if (sentenceBuffer.trim().length > 0) {
-                                enqueueTtsChunk(sentenceBuffer.trim(), textSpan);
+                            const remainingChunk = sentenceBuffer.replace(/^[ \t]+|[ \t]+$/g, '');
+                            if (remainingChunk.trim().length > 0) {
+                                enqueueTtsChunk(remainingChunk, textSpan);
+                                sentenceBuffer = "";
                             }
                             if (data.standby === true) document.body.classList.add('standby-mode');
                             else if (data.standby === false) document.body.classList.remove('standby-mode');

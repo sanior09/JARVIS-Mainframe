@@ -117,3 +117,10 @@ quick_push.bat
 git_push.bat
 push_to_github.bat
 push_*.bat
+
+# Cloud Bot & Minecraft Bot Runtime / Personal Data
+cloud_bot/data/
+cloud_bot/chat_logs/
+cloud_bot/friend_names.json
+minecraft_bot/conversation_logs/
+minecraft_bot/memory.json

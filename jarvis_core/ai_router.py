@@ -21,9 +21,18 @@ load_dotenv(override=True)
 logger = logging.getLogger("JARVIS")
 
 import queue
+import threading
 import time
 ACTIVE_STREAM_QUEUE: Optional[queue.Queue] = None
+ACTIVE_STREAM_THREAD_ID: Optional[int] = None
+ACTIVE_STREAM_EMITTED: bool = False
+_STREAM_TLS = threading.local()
 GLOBAL_PRIMARY_ENGINE = "groq"
+
+
+def set_stream_call_allowed(allowed: bool) -> None:
+    """Marks the current thread as explicitly inside user-facing response generation."""
+    _STREAM_TLS.allow = bool(allowed)
 
 _ROUTER_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ACTIVE_MODEL_FILE = os.path.join(_ROUTER_BASE_DIR, "system_cache", "active_model.json")
@@ -240,19 +249,19 @@ def call_groq_model(
             truncated.pop(1)
         serialised = truncated
 
-    # Truncate overly verbose messages to stay within token budget
+    # Truncate overly verbose messages to stay within token budget without stripping core directives
     for msg in serialised:
         c = msg.get("content")
         if isinstance(c, str):
-            if msg.get("role") == "system" and len(c) > 3500:
-                msg["content"] = c[:3500] + "\n[System Context Compacted for Groq]"
-            elif msg.get("role") != "system" and len(c) > 1800:
-                msg["content"] = c[:1800] + "\n... [Content Truncated for TPM Guard]"
+            if msg.get("role") == "system" and len(c) > 7500:
+                msg["content"] = c[:4800] + "\n...[System Context Compacted]...\n" + c[-2500:]
+            elif msg.get("role") != "system" and len(c) > 2200:
+                msg["content"] = c[:2200] + "\n... [Content Truncated for TPM Guard]"
 
     kwargs: Dict[str, Any] = {
         "messages": serialised,
         "temperature": 0.7,
-        "max_tokens": 1024,
+        "max_tokens": 2048,
     }
     if tools and not has_image:
         # Deduplicate tools and cap to top 10 to keep schema small
@@ -292,6 +301,14 @@ def call_groq_model(
             if m and m.lower() not in ("groq", "gemini", "ollama") and not (m in seen or seen.add(m))
         ]
 
+    internal_markers = ("โจทย์ที่ต้องวางแผน:", "Data Critic Node", "Self-Reflection", "วิเคราะห์สถานะและดำเนินการ")
+    is_internal_prompt = any(
+        isinstance(m.get("content"), str) and any(mk in m["content"] for mk in internal_markers)
+        for m in serialised
+    )
+    thread_matches = (ACTIVE_STREAM_THREAD_ID is None or ACTIVE_STREAM_THREAD_ID == threading.get_ident())
+    stream_allowed = getattr(_STREAM_TLS, "allow", False)
+
     for candidate_model in candidate_list:
         kwargs["model"] = candidate_model
         if candidate_model and candidate_model.startswith("openai/"):
@@ -299,7 +316,8 @@ def call_groq_model(
         else:
             kwargs.pop("reasoning_format", None)
         try:
-            if ACTIVE_STREAM_QUEUE is not None and not kwargs.get("tools"):
+            if ACTIVE_STREAM_QUEUE is not None and thread_matches and stream_allowed and not is_internal_prompt and not kwargs.get("tools"):
+                global ACTIVE_STREAM_EMITTED
                 kwargs["stream"] = True
                 response = client.chat.completions.create(**kwargs)
                 message_content = ""
@@ -307,6 +325,7 @@ def call_groq_model(
                     delta = chunk.choices[0].delta
                     if delta.content:
                         ACTIVE_STREAM_QUEUE.put(delta.content)
+                        ACTIVE_STREAM_EMITTED = True
                         message_content += delta.content
                 ACTIVE_STREAM_QUEUE.put("[DONE_LLM]")
                 try:

@@ -29,6 +29,23 @@ def test_normalize_thai_text():
     expected = "### 1. หัวข้อ\n- ข้อแรก ย่อย\n  - ข้อย่อย\n\n### 2. ถัดไป\nสวัสดีครับ"
     assert normalize_thai_text(multiline, preserve_newlines=True) == expected
 
+
+def test_sanitize_ai_response_converts_pipe_tables():
+    from jarvis_text_utils import sanitize_ai_response
+    raw = (
+        "สรุปแผน---## โครงสร้าง\n"
+        "| โฟลเดอร์ | รายละเอียด |\n"
+        "|----------|------------|\n"
+        "| **01_Design** | แบบ CAD |\n"
+        "| **02_Materials** | วัสดุ |"
+    )
+    cleaned = sanitize_ai_response(raw)
+    assert "|---|" not in cleaned
+    assert "|----------|" not in cleaned
+    assert "## โครงสร้าง" in cleaned
+    assert "- **01_Design** : แบบ CAD" in cleaned
+    assert "- **02_Materials** : วัสดุ" in cleaned
+
 def test_is_safe_path():
     base = os.path.abspath("C:/JARVIS")
     # Safe paths

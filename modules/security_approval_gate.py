@@ -117,7 +117,16 @@ def request_approval(action: str, detail: str, timeout_sec: float = 25.0) -> boo
     except Exception as e:
         logger.error(f"[SECURITY GATE] Failed to dispatch HUD event: {e}")
 
-    # Polling wait loop for user's click on HUD
+    # Mirror interactive [Allow]/[Deny] approval card to Discord system-alerts (optional)
+    try:
+        from modules.jarvis_discord_adapter import get_discord_adapter
+        discord_adapter = get_discord_adapter()
+        if discord_adapter and discord_adapter.is_active:
+            discord_adapter.send_security_approval_request(req_id=req_id, action=action, detail=detail)
+    except Exception as e:
+        logger.debug(f"[SECURITY GATE] Optional Discord approval mirror skipped: {e}")
+
+    # Polling wait loop for user's click on HUD or Discord
     start_time = time.time()
     while time.time() - start_time < timeout_sec:
         time.sleep(0.15)
@@ -137,13 +146,19 @@ def request_approval(action: str, detail: str, timeout_sec: float = 25.0) -> boo
     return False
 
 
-def resolve_approval(allowed: bool) -> None:
+def resolve_approval(allowed: bool, request_id: Optional[str] = None) -> None:
     """
-    Called by Dynamic Island when user clicks [Allow] or [Deny] button.
+    Called by Dynamic Island or Discord interactive button when user clicks [Allow] or [Deny].
     Updates approval state file to unblock waiting thread.
     """
     current = _read_state()
     if not current or current.get("status") != "PENDING":
+        return
+    if request_id and current.get("request_id") != request_id:
+        logger.warning(
+            f"[SECURITY GATE] Ignored stale approval resolution for '{request_id}' "
+            f"(active='{current.get('request_id')}')"
+        )
         return
 
     current["status"] = "ALLOWED" if allowed else "DENIED"

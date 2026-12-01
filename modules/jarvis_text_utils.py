@@ -92,8 +92,33 @@ def sanitize_ai_response(text: str) -> str:
     text = re.sub(r'\{"[a-zA-Z_]+"\s*:\s*"[^"]*"\}', '', text)
     text = re.sub(r'\[[A-Z_\s]{4,}\]', '', text)
 
+    # Convert Markdown pipe tables and inline headings/dividers into clean bullet items (outside fenced code blocks)
+    parts = re.split(r'(```[\s\S]*?```)', text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        seg = re.sub(r'([^\n])[ \t]*---+[ \t]*(?=#{1,6}[ \t]+)', r'\1\n\n', seg)
+        seg = re.sub(r'([^\n])[ \t]+(#{1,6}[ \t]+)', r'\1\n\n\2', seg)
+        clean_lines = []
+        for raw_line in seg.splitlines():
+            stripped = raw_line.strip()
+            if re.match(r'^[\-\=\*]{3,}$', stripped):
+                clean_lines.append('')
+                continue
+            if stripped.startswith('|') and stripped.endswith('|') and stripped.count('|') >= 2:
+                cells = [c.strip() for c in stripped.strip('|').split('|')]
+                # Skip Markdown table separator rows such as |---|---|
+                if cells and all(re.match(r'^:?-{2,}:?$', c) or not c for c in cells):
+                    continue
+                non_empty = [c for c in cells if c]
+                if non_empty:
+                    clean_lines.append('- ' + ' : '.join(non_empty))
+                continue
+            clean_lines.append(raw_line)
+        parts[idx] = '\n'.join(clean_lines)
+    text = ''.join(parts)
+
     text = re.sub(r'\n{3,}', '\n\n', text)
-    text = re.sub(r'  +', ' ', text)
+    text = re.sub(r'[ \t]{2,}', ' ', text)
     text = text.strip()
 
     return text
