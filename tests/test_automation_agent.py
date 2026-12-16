@@ -49,18 +49,33 @@ def test_safe_command_execution():
 
 
 @pytest.mark.agent
-def test_thai_safe_text_typing():
+def test_thai_safe_text_typing(monkeypatch):
+    import jarvis_core.automation_agent as aa
     agent = get_computer_agent()
-    # Test typing Thai characters via clipboard paste
+    monkeypatch.setattr(aa.pyperclip, "copy", lambda text: None)
+    monkeypatch.setattr(aa.pyautogui, "hotkey", lambda *keys: None)
+    monkeypatch.setattr(aa.pyautogui, "press", lambda *a, **kw: None)
+    # Test typing Thai characters via clipboard paste without mutating host desktop/clipboard
     res = agent.type_text("สวัสดีครับ จาร์วิสกำลังทดสอบระบบ", use_clipboard=True)
     assert res.success is True
     assert "clipboard paste" in res.message
 
 
 @pytest.mark.agent
-def test_goal_decomposition_calc():
+def test_goal_decomposition_calc(monkeypatch):
+    import sys
+    import types
+    from jarvis_core.automation_agent import ActionResult
+
+    fake_takeover = types.SimpleNamespace(
+        start_screen_takeover=lambda *a, **kw: None,
+        stop_screen_takeover=lambda *a, **kw: None,
+        is_screen_takeover_stopped=lambda: True,
+    )
+    monkeypatch.setitem(sys.modules, "jarvis_screen_takeover", fake_takeover)
     agent = get_computer_agent()
-    # Test planning a calculator goal
+    monkeypatch.setattr(agent, "launch_app", lambda app: ActionResult(True, "launch_app", f"Mock launched {app}"))
+
     res = agent.execute_goal("เปิดเครื่องคิดเลข")
     assert res["status"] == "success"
     assert "calc" in res["goal"].lower() or "เครื่องคิดเลข" in res["goal"]
@@ -68,8 +83,20 @@ def test_goal_decomposition_calc():
 
 
 @pytest.mark.agent
-def test_goal_decomposition_screenshot():
+def test_goal_decomposition_screenshot(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    fake_takeover = types.SimpleNamespace(
+        start_screen_takeover=lambda *a, **kw: None,
+        stop_screen_takeover=lambda *a, **kw: None,
+        is_screen_takeover_stopped=lambda: True,
+    )
+    monkeypatch.setitem(sys.modules, "jarvis_screen_takeover", fake_takeover)
     agent = get_computer_agent()
+    fake_sc = str(tmp_path / "mock_screen.png")
+    monkeypatch.setattr(agent, "take_screenshot", lambda *a, **kw: fake_sc)
+
     res = agent.execute_goal("จับภาพหน้าจอคอมพิวเตอร์ตอนนี้")
     assert res["status"] == "success"
     assert "screenshot" in res["message"].lower() or "บันทึก" in res["message"]

@@ -40,8 +40,6 @@ class TracebackASTAnalyzer(ASTSynthesizerInterface):
         Generates a naive patch. 
         In a full enterprise implementation, this would involve LLM-guided AST transformation.
         """
-        import astor # To convert AST back to source (if we did transformation)
-        
         fault_ast_dump = self.analyze_fault(context)
         
         # Example naive self-healing: Wrapping the faulty line in a try-except pass

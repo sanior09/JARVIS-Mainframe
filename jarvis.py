@@ -301,15 +301,9 @@ try:
     from jarvis_core.wake_word import wake_word_engine
 
     sys_asi_swarm_mind = SwarmMind()
-    
-    # Awaken the true Autonomous Evolution Protocol (LLM-driven self-rewriting)
     evolution_interval = int(os.getenv("EVOLUTION_INTERVAL_SECONDS", 21600))  # 6 hours
     sys_evolution_scheduler = EvolutionScheduler(interval_seconds=evolution_interval)
-    sys_evolution_scheduler.start()
-    
-    # Start Predictive Actions (Proactive Assistant)
-    predictive_engine.start()
-    
+
     # Callback for Wake Word
     def on_wake_word_detected(command: str = "", full_text: str = ""):
         ww_logger = logging.getLogger("JarvisWakeWord")
@@ -343,11 +337,25 @@ try:
                 wake_word_engine.resume()
             except Exception:
                 pass
-            
-    # Start Always-On Wake Word (Background Thread)
-    wake_word_engine.start(callback=on_wake_word_detected)
 
-    print("[ASI CORE] Phase 10: Swarm Intelligence & Autonomous Evolution Awakened.")
+    def _start_phase10_daemons() -> None:
+        """Starts Phase 10 background daemons only on actual Mainframe boot (not on library/test import)."""
+        try:
+            if sys_evolution_scheduler and not getattr(sys_evolution_scheduler, "running", False):
+                sys_evolution_scheduler.start()
+        except Exception as _ev_e:
+            logger.error(f"[BOOT] EvolutionScheduler start error: {_ev_e}")
+        try:
+            predictive_engine.start()
+        except Exception as _pr_e:
+            logger.error(f"[BOOT] PredictiveEngine start error: {_pr_e}")
+        if os.getenv("ENABLE_WAKE_WORD", "true").lower() in ("true", "1", "yes"):
+            try:
+                wake_word_engine.start(callback=on_wake_word_detected)
+            except Exception as _ww_e:
+                logger.error(f"[BOOT] WakeWordEngine start error: {_ww_e}")
+
+    print("[ASI CORE] Phase 10: Swarm Intelligence & Autonomous Evolution Ready.")
 except (ImportError, Exception) as e:
     print(f"[ASI CORE] Failed to awaken Phase 10 ASI modules: {e}")
 
@@ -370,7 +378,12 @@ try:
     from linebot.v3.webhooks import MessageEvent, TextMessageContent, ImageMessageContent, AudioMessageContent, FileMessageContent
     HAS_LINE_SDK = True
     LINE_SDK_V3 = True
+    try:
+        from linebot.v3.webhooks import VideoMessageContent
+    except ImportError:
+        VideoMessageContent = None  # type: ignore
 except ImportError:
+    VideoMessageContent = None  # type: ignore
     try:
         from linebot import LineBotApi, WebhookHandler
         from linebot.exceptions import InvalidSignatureError
@@ -687,7 +700,8 @@ def _run_safety_governor():
     except Exception as e:
         logger.error(f"[Advanced Core] Safety governor loop exited: {e}")
 
-threading.Thread(target=_run_safety_governor, daemon=True).start()
+if __name__ == "__main__":
+    threading.Thread(target=_run_safety_governor, daemon=True, name="SafetyGovernorThread").start()
 
 try:
     jarvis_scheduler = BackgroundScheduler(
@@ -1239,22 +1253,25 @@ if 'METRICS' in globals() and METRICS is not None:
         METRICS.set_default_model(GROQ_MODEL)
 
 def purge_temporary_buffers() -> None:
-    """[NACHAPOL PROTOCOL] ดำเนินการบำรุงรักษาหน่วยความจำและล้างไฟล์แคชเพื่อให้ระบบทำงานได้เต็มประสิทธิภาพตามมาตรฐาน Nachapol Industries"""
-    try: 
+    """[NACHAPOL PROTOCOL] ดำเนินการบำรุงรักษาหน่วยความจำและล้างไฟล์แคชชั่วคราวโดยไม่กระทบ venv หรือ logs หลัก"""
+    skip_dirs = {
+        "venv", ".venv", ".git", "node_modules", "jarvis_vector_db",
+        "backups", "logs", "reports", "data",
+    }
+    try:
         for root, dirs, files in os.walk(BASE_DIR):
-            
-            if '__pycache__' in dirs:
+            dirs[:] = [d for d in dirs if d not in skip_dirs]
+            if '__pycache__' in dirs and root == BASE_DIR:
                 shutil.rmtree(os.path.join(root, '__pycache__'), ignore_errors=True)
-            
+                dirs.remove('__pycache__')
             for file in files:
-                
-                if file.endswith('.log') and file != 'agent_core.log':
+                if root == BASE_DIR and file.startswith("temp_") and file.endswith(".log"):
                     try:
                         os.remove(os.path.join(root, file))
-                    except (IOError, OSError, FileNotFoundError, PermissionError) as rm_err:
+                    except OSError as rm_err:
                         logger.debug(f"[CLEANUP] Could not remove {file}: {rm_err}")
-    except (IOError, OSError, FileNotFoundError, PermissionError) as e:
-        logger.error(f"Cleanup error: {e}") 
+    except OSError as e:
+        logger.error(f"Cleanup error: {e}")
 
 HA_URL = os.getenv("HOME_ASSISTANT_URL", "http://192.168.1.120:8123").strip().rstrip('/')
 HA_TOKEN = os.getenv("HOME_ASSISTANT_TOKEN", "YOUR_LONG_LIVED_ACCESS_TOKEN_HERE").strip().strip('"').strip("'")
@@ -1499,7 +1516,8 @@ def execute_boot_automation():
     except Exception as e:
         logger.error(f"[Learning] Failed to start Learning Scheduler: {e}")
 
-purge_temporary_buffers()
+if __name__ == "__main__":
+    purge_temporary_buffers()
 initialize_synaptic_storage()
 
 SYSTEM_TELEMETRY_LOG = [] 
@@ -1642,55 +1660,15 @@ def load_advanced_modules():
             
     logger.info(f"[AWAKENING] Mass Connection Complete. Activated {loaded_count} advanced modules.")
 
-logger.info("[BOOT] Initializing Mass Awakening Protocol...")
-load_advanced_modules()
+if __name__ == "__main__":
+    logger.info("[BOOT] Initializing Mass Awakening Protocol...")
+    load_advanced_modules()
 
 logger.info("[BOOT] Initializing ChromaDB PersistentClient...")
 chroma_client = chromadb.PersistentClient(path="./jarvis_vector_db")
 logger.info("[BOOT] ChromaDB Initialized.")
 
-class _LockedCollectionProxy:
-    """Thread-safe proxy around a ChromaDB Collection to prevent concurrent HNSW compaction corruption."""
-
-    def __init__(self, collection, lock=None):
-        self._col = collection
-        self._lock = lock or threading.RLock()
-
-    def add(self, *args, **kwargs):
-        with self._lock:
-            return self._col.add(*args, **kwargs)
-
-    def upsert(self, *args, **kwargs):
-        with self._lock:
-            return self._col.upsert(*args, **kwargs)
-
-    def query(self, *args, **kwargs):
-        with self._lock:
-            return self._col.query(*args, **kwargs)
-
-    def get(self, *args, **kwargs):
-        with self._lock:
-            return self._col.get(*args, **kwargs)
-
-    def update(self, *args, **kwargs):
-        with self._lock:
-            return self._col.update(*args, **kwargs)
-
-    def delete(self, *args, **kwargs):
-        with self._lock:
-            return self._col.delete(*args, **kwargs)
-
-    def count(self, *args, **kwargs):
-        with self._lock:
-            return self._col.count(*args, **kwargs)
-
-    def peek(self, *args, **kwargs):
-        with self._lock:
-            return self._col.peek(*args, **kwargs)
-
-    def __getattr__(self, name):
-        return getattr(self._col, name)
-
+from jarvis_core.memory.chroma_proxy import LockedCollectionProxy as _LockedCollectionProxy
 
 _CHROMA_COLLECTION_LOCK = threading.RLock()
 personal_collection = _LockedCollectionProxy(
@@ -2445,8 +2423,18 @@ def get_relevant_tools(user_text, all_tools):
         "ส่งข้อความ": ["control_social_media", "control_computer_agent"],
         "line": ["control_social_media", "control_computer_agent"],
         "ไลน์": ["control_social_media", "control_computer_agent"],
-        "discord": ["control_social_media", "control_computer_agent"],
-        "ดิสคอร์ด": ["control_social_media", "control_computer_agent"],
+        "discord": ["manage_windows_processes", "control_social_media", "control_computer_agent"],
+        "ดิสคอร์ด": ["manage_windows_processes", "control_social_media", "control_computer_agent"],
+        "บอท": ["manage_windows_processes", "get_server_telemetry"],
+        "รันอยู่ไหม": ["manage_windows_processes", "get_server_telemetry"],
+        "เปิดอยู่ไหม": ["manage_windows_processes", "get_server_telemetry"],
+        "โปรเซส": ["manage_windows_processes"],
+        "เปิดอยู่บ้าง": ["manage_windows_processes"],
+        "โปรแกรมอะไร": ["manage_windows_processes"],
+        "แอปอะไร": ["manage_windows_processes"],
+        "รายการโปรแกรม": ["manage_windows_processes"],
+        "ลิสโปรแกรม": ["manage_windows_processes"],
+        "สถานะบอท": ["manage_windows_processes", "get_server_telemetry"],
         "messenger": ["control_social_media", "control_computer_agent"],
         "เฟส": ["control_social_media", "control_computer_agent"],
         "facebook": ["control_social_media", "control_computer_agent"],
@@ -2858,7 +2846,7 @@ def tool_execution_node(state: AgentState):
             c = conn.cursor()
             c.execute("SELECT worker_id FROM jarvis_task_queue WHERE status = 'processing' ORDER BY timestamp DESC LIMIT 1")
             row = c.fetchone()
-            if row and row[0]:
+            if row and row[0] and state.get('tool_iterations', 0) == 0:  # one ack per request, no spam
                 threading.Thread(target=_line_push_text, args=(row[0], f"⚡ {ack_msg} (กำลังใช้เครื่องมือ: {last_message.tool_calls[0]['name']})"), daemon=True).start()
                 
         # 3. Dynamic Island Status
@@ -4376,28 +4364,6 @@ def get_light_status_operation(entity_id=None):
         logger.error(f"Light Status Error: {e}")
         return f"[WINDOW: Network Diagnostic]\nเกรงว่าระบบประมวลผลพบข้อขัดข้องในการเชื่อมต่อกับสมาร์ทโฮม: {str(e)} ครับท่าน\n[END_WINDOW]"
 
-def activate_ha_scene_operation(entity_id: str) -> str:
-    """เรียกใช้ Scene ใน Home Assistant"""
-    if not HA_TOKEN or "YOUR_LONG_LIVED_ACCESS_TOKEN" in HA_TOKEN:
-        return "เกรงว่าระบบควบคุมสมาร์ทโฮมยังไม่ได้รับการตั้งค่า Access Token ครับท่าน"
-
-    url = f"{HA_URL}/api/services/scene/turn_on"
-    headers = {"Authorization": f"Bearer {HA_TOKEN}", "Content-Type": "application/json"}
-    payload = {"entity_id": entity_id}
-    try:
-        response = requests.post(url, json=payload, headers=headers, timeout=5)
-        if response.status_code in (200, 201):
-            logger.info(f"[SCENE ACTIVATION] Scene '{entity_id}' activated successfully")
-            return random.choice(_HA_CONFIRMATION_PHRASES)
-        logger.warning(f"[SCENE ACTIVATION] HA returned HTTP {response.status_code} for scene '{entity_id}'")
-        return f"เกรงว่า... ไม่สามารถเรียกใช้ Scene ได้ (Error {response.status_code}) ครับท่าน"
-    except requests.exceptions.Timeout:
-        logger.error(f"[SCENE ACTIVATION] Request timed out for scene '{entity_id}'")
-        return "เกรงว่า... Home Assistant ไม่ตอบสนอง ครับท่าน"
-    except (requests.exceptions.RequestException, ConnectionError, OSError) as e:
-        logger.error(f"[SCENE ACTIVATION] Error: {e}")
-        return f"[WINDOW: Network Diagnostic]\nเกรงว่าระบบจะพบข้อขัดข้องในการเปิดใช้งาน Scene: {e} ครับท่าน\n[END_WINDOW]"
-
 def get_max_circuit_temp() -> float:
     """ดึงอุณหภูมิวงจรสูงสุดที่บันทึกไว้ใน Memory DB"""
     try:
@@ -4906,6 +4872,18 @@ def should_continue(state: AgentState) -> str:
     if not messages:
         return END
 
+    # [LOOP GUARD] same tool + same args requested 3 times in a row -> stop the cycle
+    try:
+        _sigs = []
+        for _m in messages:
+            for _tc in (getattr(_m, "tool_calls", None) or []):
+                _sigs.append((_tc.get("name"), json.dumps(_tc.get("args", {}), sort_keys=True, default=str)))
+        if len(_sigs) >= 3 and len(set(_sigs[-3:])) == 1:
+            logger.warning(f"[SENTINEL] Repeated identical tool call detected ({_sigs[-1][0]}). Terminating cycle.")
+            return END
+    except Exception as _guard_err:  # noqa: BLE001
+        logger.debug(f"[SENTINEL] loop guard skipped: {_guard_err}")
+
     last_message = messages[-1]
 
     if isinstance(last_message, AIMessage) and getattr(last_message, "tool_calls", None):
@@ -5000,7 +4978,15 @@ app = Flask(__name__,
             template_folder='web', 
             static_folder='web', 
             static_url_path='/static')
-CORS(app)
+_ALLOWED_CORS_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "JARVIS_CORS_ORIGINS",
+        "http://127.0.0.1:5050,http://localhost:5050",
+    ).split(",")
+    if o.strip()
+]
+CORS(app, origins=_ALLOWED_CORS_ORIGINS)
 
 import jinja2
 app.jinja_loader = jinja2.ChoiceLoader([
@@ -5099,33 +5085,28 @@ def add_header(response):
 @app.before_request
 def auth_middleware():
     """
-    Authenticate inbound API requests via shared secret token.
-    Whitelists static, mobile API, and local network requests.
+    Authenticate inbound API requests via `jarvis_core.security.http_guard` (Phase B modular extraction).
+    Blocks Cross-Origin browser CSRF against localhost and requires JARVIS_API_TOKEN
+    on all proxied/public internet requests (including /api/mobile and /api/where_am_i).
     """
-    path = request.path or ""
-    if (
-        request.endpoint in ['index', 'favicon', 'static', 'line_callback', None]
-        or path.startswith('/static')
-        or path.startswith('/api/mobile')
-        or path.startswith('/api/where_am_i')
-        or path == '/callback'
-    ):
-        return
-        
-    if request.remote_addr in ['127.0.0.1', 'localhost'] or request.remote_addr.startswith('192.168.'):  # type: ignore
-        return
+    from jarvis_core.security.http_guard import evaluate_http_request_auth
 
-    client_token = request.headers.get("X-JARVIS-TOKEN")
-    server_token = os.getenv("JARVIS_API_TOKEN")
-    
-    if not server_token or client_token != server_token:
-        logger.warning(f"[SECURITY] Unauthorized access attempt to {request.path} from {request.remote_addr}")
-        return jsonify({"error": "Unauthorized Access"}), 401
+    rejection = evaluate_http_request_auth(
+        path=request.path or "",
+        endpoint=request.endpoint,
+        headers=dict(request.headers),
+        remote_addr=request.remote_addr,
+        allowed_origins=_ALLOWED_CORS_ORIGINS,
+    )
+    if rejection is not None:
+        status_code, err_msg = rejection
+        return jsonify({"error": err_msg}), status_code
+    return None
 
 # [MODULARIZED: is_safe_path is imported from jarvis_text_utils]
 
 def save_history_to_file(history):
-    """แปลงประวัติการสนทนาเป็น JSON และบันทึกลงไฟล์ พร้อมเข้ารหัสข้อมูล"""
+    """แปลงประวัติการสนทนาเป็น JSON และบันทึกลงไฟล์ พร้อมเข้ารหัสข้อมูล (ไม่บันทึก Plaintext หากเข้ารหัสล้มเหลว)"""
     try:
         from jarvis_core.crypto_manager import crypto_manager
         raw_json = json.dumps(history[-20:], ensure_ascii=False, indent=4)
@@ -5133,9 +5114,7 @@ def save_history_to_file(history):
         with open(HISTORY_FILE, "w", encoding="utf-8") as f:
             f.write(encrypted_data)
     except Exception as e:
-        logger.error(f"[CRYPTO ERROR] Failed to save encrypted history: {e}")
-        with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump(history[-20:], f, ensure_ascii=False, indent=4)
+        logger.error(f"[CRYPTO ERROR] Failed to save encrypted history (refusing plaintext fallback): {e}")
 
 def load_history_from_file():
     """โหลดประวัติการสนทนาจากไฟล์ และถอดรหัสข้อมูล"""
@@ -6523,14 +6502,21 @@ def _install_missing_dependencies(code: str) -> List[str]:
                      'langchain_core', 'chromadb', 'psutil', 'waitress', 'duckduckgo_search', 
                      'importlib', 'importlib.util'} 
 
+    allow_auto_pip = os.getenv("JARVIS_ALLOW_AUTO_PIP_INSTALL", "false").lower() in ("true", "1", "yes")
     for module_name in module_names:
-        if module_name in standard_libs:
+        if module_name in standard_libs or not re.match(r"^[a-zA-Z0-9_\-]+$", module_name):
             continue
             
         try:
             importlib.import_module(module_name)
             logger.info(f"Module '{module_name}' is already installed.")
         except ImportError:
+            if not allow_auto_pip:
+                logger.warning(
+                    f"[SECURITY] Blocked unapproved automatic pip install for '{module_name}'. "
+                    "Set JARVIS_ALLOW_AUTO_PIP_INSTALL=true only if explicitly authorized."
+                )
+                continue
             logger.info(f"Module '{module_name}' not found. Attempting to install...")
             try:
                 subprocess.check_call([sys.executable, "-m", "pip", "install", module_name])
@@ -6606,9 +6592,23 @@ def build_knowledge_graph_relation(entity_a, relation, entity_b, confidence=1.0,
     except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.IntegrityError) as e:
         return f"ล้มเหลวในการเชื่อมโยง Graph: {e}"
 
+def _resolve_safe_dynamic_tool_path(tool_name: str) -> Optional[str]:
+    if not tool_name or not isinstance(tool_name, str):
+        return None
+    if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]{0,63}$", tool_name):
+        return None
+    base_real = os.path.realpath(DYNAMIC_TOOLS_DIR)
+    candidate = os.path.realpath(os.path.join(DYNAMIC_TOOLS_DIR, f"{tool_name}.py"))
+    if os.path.commonpath([base_real, candidate]) != base_real:
+        return None
+    return candidate
+
+
 def generate_new_tool_operation(tool_name, code, purpose):
     """บันทึกโค้ดที่ AI สร้างขึ้นลงเป็นไฟล์ .py ผ่าน Sandbox และ Hot-reloader"""
-    file_path = os.path.join(DYNAMIC_TOOLS_DIR, f"{tool_name}.py")
+    file_path = _resolve_safe_dynamic_tool_path(tool_name)
+    if not file_path:
+        return f"[WINDOW: Tool Factory Security Violation]\nปฏิเสธชื่อเครื่องมือ '{tool_name}' เนื่องจากรูปแบบชื่อไม่ปลอดภัยหรือพยายามทำ Path Traversal\n[END_WINDOW]"
     try:
         # 1. Cognitive Tool Factory AST Security Check
         if 'tool_factory' in globals() and tool_factory:
@@ -6722,7 +6722,9 @@ def auto_evolve_tool_from_vision(app_name: str, task_description: str) -> str:
 
 def delete_custom_tool_operation(tool_name):
     """ลบเครื่องมือที่ AI สร้างขึ้นออกจากโฟลเดอร์และหน่วยความจำ"""
-    file_path = os.path.join(DYNAMIC_TOOLS_DIR, f"{tool_name}.py")
+    file_path = _resolve_safe_dynamic_tool_path(tool_name)
+    if not file_path:
+        return f"[WINDOW: Security Violation]\nปฏิเสธการลบเครื่องมือ '{tool_name}' เนื่องจากชื่อไฟล์ไม่ปลอดภัย\n[END_WINDOW]"
     try:
         if os.path.exists(file_path):
             os.remove(file_path)
@@ -7522,24 +7524,24 @@ def compile_and_dispatch_os_payload_operation(user_instruction: str) -> str:
 def guardrail_validation(tool_name: str, args: dict) -> str:
     """[MODULE: Engineering & Lab Safety Sentinel]
     ตรวจสอบคำสั่งที่มีความเสี่ยงด้านระบบปฏิบัติการ ฮาร์ดแวร์ หรือวงจรไฟฟ้า 
-    ก่อนอนุญาตให้รัน เพื่อความปลอดภัยสูงสุด (Safety Guardrail) พร้อมระบบขออนุมัติ Dynamic Island HUD
+    ก่อนอนุญาตให้รัน เพื่อความปลอดภัยสูงสุด (Safety Guardrail - Fail-Closed)
     """
     if EMERGENCY_STOP_FLAG:
         raise PermissionError(f"[SENTINEL] ปฏิเสธการรัน {tool_name} เนื่องจากระบบอยู่ในสถานะ EMERGENCY STOP")
 
     try:
         from modules.security_approval_gate import is_dangerous_action, request_approval
-        is_danger, danger_desc = is_dangerous_action(tool_name, args)
+        safe_args = args if isinstance(args, dict) else {}
+        is_danger, danger_desc = is_dangerous_action(tool_name, safe_args)
         if is_danger:
-            is_confirmed = args.get("user_confirmed", False) or args.get("force_execute", False)
-            if not is_confirmed:
-                logger.warning(f"[SECURITY ALERT] Requesting HUD approval for {tool_name}: {danger_desc}")
-                approved = request_approval(tool_name, danger_desc, timeout_sec=25.0)
-                if not approved:
-                    return f"⚠️ [SECURITY PROTOCOL] ACTION BLOCKED: เจ้านายปฏิเสธหรือคำขอหมดเวลา ไม่อนุญาตให้รันคำสั่ง '{tool_name}' ({danger_desc}) ผ่านระบบความปลอดภัย Dynamic Island"
-                logger.info(f"[SECURITY GATE] Action '{tool_name}' approved by user via Dynamic Island.")
+            logger.warning(f"[SECURITY ALERT] Requesting HUD approval for {tool_name}: {danger_desc}")
+            approved = request_approval(tool_name, danger_desc, timeout_sec=25.0)
+            if not approved:
+                return f"⚠️ [SECURITY PROTOCOL] ACTION BLOCKED: เจ้านายปฏิเสธหรือคำขอหมดเวลา ไม่อนุญาตให้รันคำสั่ง '{tool_name}' ({danger_desc}) ผ่านระบบความปลอดภัย Dynamic Island"
+            logger.info(f"[SECURITY GATE] Action '{tool_name}' approved by user via Dynamic Island.")
     except Exception as e:
-        logger.error(f"[SECURITY GATE] Error during security approval check: {e}")
+        logger.error(f"[SECURITY GATE] Error during security approval check (Fail-Closed): {e}")
+        return f"⚠️ [SECURITY PROTOCOL] ACTION BLOCKED: ระบบตรวจสอบความปลอดภัยขัดข้อง จึงระงับการรันคำสั่ง '{tool_name}' ({e})"
 
     return None  # type: ignore
 
@@ -11086,78 +11088,36 @@ def _line_process_and_push_with_image(user_id: str, user_text: str, image_b64: s
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-# [LINE IMAGE CACHE] — จำรูปล่าสุดที่ user ส่งมา เพื่อให้ถาม followup ได้
-# { user_id: {"b64": str, "timestamp": float} } — expire หลัง 10 นาที
+# [LINE IMAGE CACHE — MODULARIZED Phase B -> jarvis_core.channels.line_image_policy]
+# Memory-bounded LRU+TTL cache with DynamicHardwareGovernor pressure eviction
 # ══════════════════════════════════════════════════════════════════════════════
-_LINE_IMAGE_CACHE: dict[str, dict] = {}
-IMAGE_CACHE_TTL = 600  # 10 minutes
+from jarvis_core.channels.line_image_policy import (
+    IMAGE_CACHE_TTL,
+    IMAGE_FOLLOWUP_EXPLICIT_KEYWORDS as _IMAGE_FOLLOWUP_EXPLICIT_KEYWORDS,
+    IMAGE_REFERENCE_HINTS as _IMAGE_REFERENCE_HINTS,
+    NON_IMAGE_QUERY_KEYWORDS as _NON_IMAGE_QUERY_KEYWORDS,
+    STRICT_NON_IMAGE_KEYWORDS as _STRICT_NON_IMAGE_KEYWORDS,
+    LineImageCache,
+    should_use_image_cache as _policy_should_use_image_cache,
+    text_refers_to_missing_image as _text_refers_to_missing_image,
+)
+
+_LINE_IMAGE_CACHE = LineImageCache(max_entries=12, ttl_sec=IMAGE_CACHE_TTL, max_total_bytes=8 * 1024 * 1024)
+
 
 def _cache_line_image(user_id: str, image_b64: str) -> None:
-    """บันทึกรูปภาพล่าสุดของ user ลง cache"""
-    import time as _t
-    _LINE_IMAGE_CACHE[user_id] = {"b64": image_b64, "timestamp": _t.time()}
-    logger.info(f"[IMAGE CACHE] Stored image for {user_id[:8]}... (TTL={IMAGE_CACHE_TTL}s)")
+    """บันทึกรูปภาพล่าสุดของ user ลง memory-bounded cache"""
+    _LINE_IMAGE_CACHE.store(user_id, image_b64)
+
 
 def _get_cached_image(user_id: str) -> str | None:
     """ดึงรูปภาพล่าสุดของ user จาก cache (ถ้ายังไม่หมดอายุ)"""
-    import time as _t
-    entry = _LINE_IMAGE_CACHE.get(user_id)
-    if entry and (_t.time() - entry["timestamp"]) < IMAGE_CACHE_TTL:
-        return entry["b64"]
-    if entry:
-        _LINE_IMAGE_CACHE.pop(user_id, None)  # expired
-    return None
+    return _LINE_IMAGE_CACHE.get_b64(user_id)
 
-_IMAGE_FOLLOWUP_EXPLICIT_KEYWORDS = [
-    # คำที่ระบุถึงรูปภาพโดยตรง
-    "รูปนี้", "ในรูป", "ดูรูป", "จากรูป", "ภาพนี้", "ในภาพ", "รูปที่ส่ง", "ภาพที่ส่ง",
-    "รูปเมื่อกี้", "ภาพเมื่อกี้", "ของในรูป", "คนในรูป", "สินค้าในรูป", "สถานที่ในรูป",
-    "อ่านข้อความในรูป", "แปลข้อความในรูป", "ข้อความในภาพ", "ตัวหนังสือในรูป",
-    # คำถามเจาะจงถึงสิ่งในรูป/สถานที่
-    "อันนี้คืออะไร", "นี่คืออะไร", "สิ่งนี้คืออะไร", "ตัวนี้คืออะไร", "ชิ้นนี้คืออะไร",
-    "ที่นี่คือที่ไหน", "สถานที่นี้คือที่ไหน", "ตรงนี้คือที่ไหน",
-    "แบรนด์อะไร", "ยี่ห้ออะไร", "รุ่นอะไร", "ราคาเท่าไหร่", "กี่บาท",
-    "ของแท้ไหม", "ของแท้หรือเปล่า", "ของแท้หรือปลอม",
-    # English
-    "what is in the image", "in the picture", "this picture", "this image", "what is this", "where is this"
-]
-
-_NON_IMAGE_QUERY_KEYWORDS = [
-    "ลิมิต", "limit", "groq", "arc reactor", "ประมวลผล", "เซิร์ฟเวอร์", "server", "แรม", "ram", "cpu",
-    "สถานะ", "status", "ระบบเป็นอะไร", "เป็นอะไร", "ทำไม", "รีเซ็ต", "reset", "restart",
-    "เปิดไฟ", "ปิดไฟ", "เปิดแอร์", "ปิดแอร์", "กี่โมง", "เวลา", "สภาพอากาศ", "อากาศ", "ข่าว",
-    "คอร์ดเพลง", "เล่นเพลง", "เปิดเพลง", "สวัสดี", "ขอบคุณ", "สบายดีไหม", "ใครสร้างคุณ"
-]
 
 def _should_use_image_cache(text: str, user_id: str | None = None) -> bool:
     """ตรวจว่าข้อความนี้ควรอ้างอิงรูปจาก cache หรือไม่ อย่างแม่นยำ ไม่ดึงรูปมามั่วซั่ว"""
-    t = text.lower().strip()
-
-    # 1. ถ้าเป็นคำถามระบบ สถานะ ลิมิต หรือคำสั่งทั่วไป -> ห้ามแนบรูปเด็ดขาด
-    if any(kw in t for kw in _NON_IMAGE_QUERY_KEYWORDS):
-        return False
-
-    # 2. ตรวจสอบว่า user มีรูปใน cache และรูปยังไม่หมดอายุ (ภายใน 3 นาที)
-    if not user_id:
-        return False
-    entry = _LINE_IMAGE_CACHE.get(user_id)
-    if not entry:
-        return False
-
-    import time as _t
-    age = _t.time() - entry.get("timestamp", 0)
-    if age > 180:  # เกิน 3 นาที ไม่นำมาใช้อัตโนมัติ
-        return False
-
-    # ถ้าเพิ่งส่งรูปมาไม่เกิน 60 วินาที ให้เดาว่าคำถามต่อไปเกี่ยวกับรูปทันที
-    if age <= 60:
-        return True
-
-    # 3. ต้องมีคีย์เวิร์ดที่ถามเกี่ยวกับรูปภาพหรือวัตถุในรูปอย่างชัดเจนเท่านั้น
-    if any(kw in t for kw in _IMAGE_FOLLOWUP_EXPLICIT_KEYWORDS):
-        return True
-
-    return False
+    return _policy_should_use_image_cache(text, user_id, _LINE_IMAGE_CACHE)
 
 if line_handler:
     if LINE_SDK_V3:
@@ -11183,6 +11143,13 @@ if line_handler:
                 cached_b64 = _get_cached_image(user_id)
                 if cached_b64:
                     logger.info(f"[IMAGE CACHE] Attaching cached image to text query from {user_id[:8]}...")
+
+            if not cached_b64 and _text_refers_to_missing_image(user_text):
+                _line_push_text(
+                    user_id,
+                    "ผมไม่พบรูปล่าสุดในหน่วยความจำ (หมดอายุหรือยังส่งไม่สำเร็จ) ครับเจ้านาย กรุณาส่งรูปอีกครั้งแล้วพิมพ์คำถามต่อทันทีภายใน 1 นาทีครับ",
+                )
+                return
 
             try:
                 if cached_b64:
@@ -11222,6 +11189,17 @@ if line_handler:
                 user_id, 
                 "ผมได้รับรูปภาพเรียบร้อยแล้ว กำลังสแตนด์บายรอคำสั่งเพิ่มเติมครับ"
             )
+
+        if VideoMessageContent is not None:
+            @line_handler.add(MessageEvent, message=VideoMessageContent)  # type: ignore
+            def handle_line_video_message(event):
+                """แจ้งตรงๆ ว่ายังวิเคราะห์วิดีโอไม่ได้ แทนที่จะปล่อยให้ LLM แต่งคำตอบ"""
+                user_id = event.source.user_id
+                _line_push_text(
+                    user_id,
+                    "ผมรับไฟล์วิดีโอได้แต่ยังวิเคราะห์เนื้อหาวิดีโอไม่ได้ครับเจ้านาย "
+                    "หากต้องการ ส่งเป็นภาพแคปหน้าจอ (Screenshot) หรือพิมพ์รายละเอียดมา ผมจะวิเคราะห์ให้ทันทีครับ",
+                )
 
         @line_handler.add(MessageEvent, message=AudioMessageContent)  # type: ignore
         def handle_line_audio_message(event):
@@ -12434,6 +12412,47 @@ def _shutdown_screen_takeover():
 atexit.register(_shutdown_dynamic_island)
 atexit.register(_shutdown_screen_takeover)
 
+# ── Phase B: Service Registry Registration & Governor Observability Endpoint ─
+try:
+    from jarvis_core.event_bus import get_event_bus as _get_event_bus, get_service_registry as _get_service_registry
+    from jarvis_core.hardware_governor import get_hardware_governor as _get_hw_governor
+    from jarvis_core.providers import get_router_engine as _get_router_engine
+
+    _svc_reg = _get_service_registry()
+    _svc_reg.register("event_bus", _get_event_bus())
+    _svc_reg.register("hardware_governor", _get_hw_governor())
+    _svc_reg.register("router_engine", _get_router_engine())
+    _svc_reg.register("personal_collection", personal_collection)
+    _svc_reg.register("line_image_cache", _LINE_IMAGE_CACHE)
+    _svc_reg.register("handle_chat_logic", handle_chat_logic)
+    _svc_reg.register("get_recent_memories", get_recent_memories)
+    _svc_reg.register("perform_live_web_search_operation", perform_live_web_search_operation)
+    _svc_reg.register("SELF_PATCH_AVAILABLE", bool(globals().get("SELF_PATCH_AVAILABLE", False)))
+    _svc_reg.register("ESSENTIAL_TOOL_NAMES", list(globals().get("ESSENTIAL_TOOL_NAMES", [])))
+    _svc_reg.register("BASE_DIR", BASE_DIR)
+    _svc_reg.register("KNOWLEDGE_BASE_DIR", KNOWLEDGE_BASE_DIR)
+
+    from jarvis_core.web_v2_blueprint import register_subsystems_v2_routes as _register_v2_bp
+
+    _register_v2_bp(app)
+except Exception as _svc_err:
+    logger.warning(f"[BOOT] Phase B service registry wiring skipped: {_svc_err}")
+
+
+@app.route('/api/system/governor', methods=['GET'])
+def system_governor_status():
+    """Phase B observability endpoint: Dynamic Hardware Governor + Unified AI Router + Cache stats."""
+    from jarvis_core.event_bus import get_event_bus
+    from jarvis_core.hardware_governor import get_hardware_governor
+    from jarvis_core.providers import get_router_engine
+
+    return jsonify({
+        "hardware": get_hardware_governor().get_health_report(include_network=False),
+        "router": get_router_engine().get_provider_status(),
+        "caches": {"line_image_cache": _LINE_IMAGE_CACHE.stats()},
+        "event_bus": get_event_bus().stats(),
+    })
+
 import json as _json
 _SUIT_CMD_QUEUE = {}           
 _SUIT_BROADCAST_QUEUE = {}     
@@ -12548,12 +12567,26 @@ def internal_alert_endpoint():
         return jsonify({"error": "LINE_OWNER_USER_ID not configured"}), 500
         
     image_filename = None
-    if image_path and os.path.exists(image_path):
-        import shutil, time
-        filename = f"alert_{int(time.time())}.jpg"
-        save_path = os.path.join(TEMP_IMAGES_DIR, filename)
-        shutil.copy2(image_path, save_path)
-        image_filename = filename
+    if image_path and isinstance(image_path, str):
+        ext = os.path.splitext(image_path)[1].lower()
+        allowed_img_dirs = [
+            os.path.realpath(TEMP_IMAGES_DIR),
+            os.path.realpath(os.path.join(BASE_DIR, "screenshots")),
+            os.path.realpath(os.path.join(BASE_DIR, "data", "thermal_scans")),
+        ]
+        real_img = os.path.realpath(image_path)
+        in_allowed_dir = any(
+            os.path.exists(d) and os.path.commonpath([d, real_img]) == d
+            for d in allowed_img_dirs
+        )
+        if ext not in (".jpg", ".jpeg", ".png", ".webp") or not in_allowed_dir:
+            logger.warning(f"[SECURITY] Blocked arbitrary file copy in internal_alert: {image_path}")
+            return jsonify({"error": "Invalid or unauthorized image_path"}), 403
+        if os.path.isfile(real_img):
+            filename = f"alert_{int(time.time())}{ext}"
+            save_path = os.path.join(TEMP_IMAGES_DIR, filename)
+            shutil.copy2(real_img, save_path)
+            image_filename = filename
         
     try:
         _line_push_messages(owner_id, message, image_filename)
@@ -12648,7 +12681,9 @@ if __name__ == "__main__":
 
     start_awareness()    
     start_diagnostics()  
-    start_network_radar() 
+    start_network_radar()
+    if '_start_phase10_daemons' in globals():
+        _start_phase10_daemons()
     
     try:
         from jarvis_vad_bargein import AudioInteractionManager  # type: ignore

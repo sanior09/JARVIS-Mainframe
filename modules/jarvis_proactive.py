@@ -28,7 +28,28 @@ DB_PATH = os.path.join(BASE_DIR, "data", "jarvis_memory.db")
 _proactive_running = False
 _last_break_reminder = 0.0
 _session_start = time.time()
+_active_work_seconds = 0.0
+_last_work_tick = time.time()
 _morning_brief_done_date = None
+
+
+def _get_windows_idle_seconds() -> float:
+    """Returns seconds since last mouse/keyboard input on Windows (0.0 on error/non-Windows)."""
+    try:
+        import ctypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
+            tick_now = ctypes.windll.kernel32.GetTickCount()
+            elapsed_ms = (tick_now - lii.dwTime) & 0xFFFFFFFF
+            return elapsed_ms / 1000.0
+    except Exception:
+        pass
+    return 0.0
 
 def _speak(text: str):
     """ส่ง TTS ให้ JARVIS พูดออกมา"""
@@ -60,12 +81,24 @@ def _notify(text: str):
         logger.error(f"LINE notification error: {e}")
 
 def _check_work_timer():
-    """แจ้งเตือนพักทุก 2 ชั่วโมง"""
-    global _last_break_reminder
-    elapsed = time.time() - _session_start
-    if elapsed > 2 * 3600 and (time.time() - _last_break_reminder) > 3600:
-        hours = int(elapsed // 3600)
-        _last_break_reminder = time.time()
+    """แจ้งเตือนพักทุก 2 ชั่วโมง เฉพาะเวลาที่ผู้ใช้งานกำลังใช้งานเครื่องจริง (เช็ก Idle Time)"""
+    global _last_break_reminder, _active_work_seconds, _last_work_tick
+    now = time.time()
+    dt = max(0.0, min(300.0, now - _last_work_tick))
+    _last_work_tick = now
+
+    idle_sec = _get_windows_idle_seconds()
+    if idle_sec >= 900.0:
+        # User stepped away for 15+ minutes -> reset continuous active work counter
+        _active_work_seconds = 0.0
+        return
+    if idle_sec < 300.0:
+        # User interacted within the last 5 minutes -> count active work time
+        _active_work_seconds += dt
+
+    if _active_work_seconds >= 2 * 3600 and (now - _last_break_reminder) > 3600:
+        hours = int(_active_work_seconds // 3600)
+        _last_break_reminder = now
         _notify(f"เจ้านาย ทำงานต่อเนื่องมา {hours} ชั่วโมงแล้ว พักสายตาสักครู่ไหมครับ")
 
 def _check_morning_briefing():

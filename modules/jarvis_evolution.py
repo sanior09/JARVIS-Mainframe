@@ -24,8 +24,10 @@ class FreeThinker:
     @staticmethod
     def extract_current_capabilities() -> str:
         try:
-            import jarvis
-            tools = getattr(jarvis, "TOOLS_DEFINITION", [])
+            # Decoupled via jarvis_core.tool_registry (breaks Circular Cycle #8 with jarvis.py)
+            from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+            tools = TOOLS_DEFINITION
             descriptions = [f"- {t.get('function', {}).get('name', 'unknown')}: {t.get('function', {}).get('description', '')}" for t in tools]
             return "\n".join(descriptions)
         except Exception as e:
@@ -132,13 +134,13 @@ class CapabilitySynthesizer:
     @staticmethod
     def propose_new_capability(capability: Dict) -> Optional[str]:
         try:
-            import jarvis
+            from jarvis_core.event_bus import get_service_registry
             from jarvis_self_patch import get_self_patch_engine
         except ImportError:
-            logger.warning("[Evolution] Cannot import jarvis or self_patch_engine.")
+            logger.warning("[Evolution] Cannot import service registry or self_patch_engine.")
             return None
-            
-        if not getattr(jarvis, "SELF_PATCH_AVAILABLE", False):
+
+        if not bool(get_service_registry().get("SELF_PATCH_AVAILABLE", False)):
             logger.warning("[Evolution] Self-patch system not available.")
             return None
         

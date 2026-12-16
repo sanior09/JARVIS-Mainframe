@@ -1,62 +1,81 @@
 # --- Core Web & System ---
-requests
-pyautogui
-psutil
-beautifulsoup4
-python-dotenv
-Flask
-flask-cors
-waitress
-pydantic
-Pillow
-pyperclip
-pynput
-pywin32; sys_platform == 'win32'
-WMI; sys_platform == 'win32'
-keyboard
+requests>=2.31.0
+pyautogui>=0.9.54
+pygetwindow>=0.0.9; sys_platform == 'win32'
+psutil>=5.9.0
+beautifulsoup4>=4.12.0
+python-dotenv>=1.0.0
+Flask>=3.0.0
+flask-cors>=4.0.0
+waitress>=3.0.0
+pydantic>=2.0.0
+Pillow>=10.0.0
+pyperclip>=1.8.2
+pynput>=1.7.6
+pywin32>=306; sys_platform == 'win32'
+WMI>=1.5.1; sys_platform == 'win32'
+keyboard>=0.13.5
 
 # --- AI & LLM Orchestration ---
-groq
-google-generativeai
-langchain-core
+groq>=0.9.0
+google-generativeai>=0.7.0
+langchain-core>=0.2.0
+langchain-text-splitters>=0.2.0
 langgraph>=0.2.0
-langgraph-checkpoint-sqlite
-chromadb
-aiosqlite
-SQLAlchemy
-duckduckgo-search
+langgraph-checkpoint-sqlite>=1.0.0
+chromadb>=0.5.0
+aiosqlite>=0.20.0
+SQLAlchemy>=2.0.0
+ddgs>=6.0.0
+duckduckgo-search>=6.0.0
 
 # --- Audio, Voice & Media ---
-edge-tts
-pygame
-sounddevice
-aiohttp
-websockets
-deepgram-sdk
+edge-tts>=6.1.9
+pygame>=2.5.0
+sounddevice>=0.4.6
+SpeechRecognition>=3.10.0
+aiohttp>=3.9.0
+websockets>=12.0
+deepgram-sdk>=3.0.0
+yt-dlp>=2024.0.0
 
 # --- Data Science & ML ---
-numpy
-scipy
-pandas
-scikit-learn
-matplotlib
-networkx
-APScheduler
+numpy>=1.24.0
+scipy>=1.11.0
+pandas>=2.0.0
+scikit-learn>=1.3.0
+matplotlib>=3.7.0
+networkx>=3.1
+APScheduler>=3.10.0
 
 # --- Document Processing & Utilities ---
-PyPDF2
-python-docx
-openpyxl
-wikipedia
-youtube-transcript-api
-feedparser
-cryptography
+PyPDF2>=3.0.0
+PyMuPDF>=1.23.0
+python-docx>=1.1.0
+openpyxl>=3.1.0
+wikipedia>=1.4.0
+youtube-transcript-api>=0.6.2
+feedparser>=6.0.10
+cryptography>=42.0.0
 
 # --- Computer Vision & Desktop UI ---
-opencv-python
-mediapipe
-PyQt6
-pywebview
+opencv-python>=4.8.0
+mss>=9.0.0
+mediapipe>=0.10.0
+PyQt6>=6.5.0
+pywebview>=5.0
 
 # --- Messaging & Integration ---
-line-bot-sdk
+line-bot-sdk>=3.5.0
+discord.py>=2.3.0
+
+# --- Testing & Quality Assurance ---
+pytest>=8.0.0
+
+# --- Optional Heavy Local AI / Vision / Hardware Extras (Install per Hardware Profile) ---
+# torch>=2.2.0
+# faster-whisper>=1.0.0
+# deepface>=0.0.90
+# ultralytics>=8.1.0
+# open3d>=0.18.0
+# pythainlp>=5.0.0

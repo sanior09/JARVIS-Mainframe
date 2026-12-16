@@ -2403,5 +2403,20 @@ def start_discord_adapter(
     adapter = JarvisDiscordAdapter(core_ref=core_ref, chat_handler=chat_handler)
     if adapter.initialize(config=config):
         _discord_adapter_instance = adapter
+        try:
+            from jarvis_core.event_bus import get_service_registry as _get_disc_svc_reg
+
+            _get_disc_svc_reg().register("discord_adapter", adapter)
+            _get_disc_svc_reg().register("get_discord_adapter", get_discord_adapter)
+        except Exception:
+            pass
         return adapter
     return None
+
+
+try:
+    from jarvis_core.event_bus import get_service_registry as _get_disc_svc_reg_init
+
+    _get_disc_svc_reg_init().register("get_discord_adapter", get_discord_adapter)
+except Exception:
+    pass

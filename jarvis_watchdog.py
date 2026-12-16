@@ -21,7 +21,7 @@ dotenv_path = os.path.join(BASE_DIR, ".env")
 load_dotenv(dotenv_path)
 
 LINE_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN")
-LINE_USER_ID = os.getenv("LINE_USER_ID")
+LINE_USER_ID = os.getenv("LINE_OWNER_USER_ID") or os.getenv("LINE_USER_ID")
 
 def send_line_alert(message: str):
     """ส่งแจ้งเตือนผ่าน LINE ทันทีโดยไม่ผ่าน jarvis.py (เผื่อ jarvis.py ตายอยู่)"""

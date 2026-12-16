@@ -1073,6 +1073,12 @@ class AgentOfficeManager:
 
 
 agent_office_manager = AgentOfficeManager()
+try:
+    from jarvis_core.event_bus import get_service_registry as _get_svc_registry
+
+    _get_svc_registry().register("agent_office_manager", agent_office_manager)
+except Exception:
+    pass
 agent_office_bp = Blueprint("agent_office", __name__)
 
 

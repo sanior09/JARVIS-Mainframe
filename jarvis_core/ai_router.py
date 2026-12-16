@@ -46,7 +46,7 @@ def get_active_model() -> str:
             with open(ACTIVE_MODEL_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
                 engine = data.get("primary_engine", "").lower().strip()
-                if engine in ("groq", "gemini", "ollama", "jarviscore"):
+                if engine in ("groq", "gemini", "ollama", "jarviscore", "openai_compatible", "custom_local", "remote_ai_server"):
                     GLOBAL_PRIMARY_ENGINE = engine
                     return engine
     except Exception:
@@ -64,6 +64,12 @@ def set_active_model(engine: str) -> str:
         eng = "ollama"
     elif "jarviscore" in eng or "slm" in eng or "core" in eng:
         eng = "jarviscore"
+    elif "remote_ai" in eng or "remote_server" in eng or "mainframe_server" in eng:
+        eng = "remote_ai_server"
+    elif "custom_local" in eng or "llamacpp" in eng or "vllm" in eng:
+        eng = "custom_local"
+    elif "openai" in eng:
+        eng = "openai_compatible"
     elif "groq" in eng or "120b" in eng:
         eng = "groq"
     else:
@@ -858,6 +864,17 @@ def call_nachapol_core(
     Returns:
         Dict with 'content' and 'tool_calls', or 'error_message' on total failure.
     """
+    def _inject_system_addon_idempotent(msgs: List[Any], addon: str, sep: str = "") -> None:
+        if not addon or not addon.strip():
+            return
+        needle = addon.strip()
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            existing = str(msgs[0].get("content", ""))
+            if needle not in existing:
+                msgs[0]["content"] = existing + sep + addon
+        else:
+            msgs.insert(0, {"role": "system", "content": addon})
+
     try:
         query_lower = ""
         if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
@@ -893,12 +910,8 @@ def call_nachapol_core(
             try:
                 from jarvis_core.persona_manager import persona_manager
                 persona_manager.analyze_and_update_preference(actual_query)
-                # Inject System Prompt dynamically
                 sys_prompt = persona_manager.get_system_prompt_injection()
-                if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-                    messages[0]["content"] = str(messages[0].get("content", "")) + sys_prompt
-                else:
-                    messages.insert(0, {"role": "system", "content": sys_prompt})
+                _inject_system_addon_idempotent(messages, sys_prompt)
             except ImportError:
                 pass
             # ----------------------------------------------------
@@ -911,10 +924,7 @@ def call_nachapol_core(
                 bridge = get_jarviscore_bridge()
                 bridge.process_stimulus(actual_query)
                 psyche_injection = bridge.get_subconscious_psyche(actual_query)
-                if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-                    messages[0]["content"] = str(messages[0].get("content", "")) + f"\n\n{psyche_injection}"
-                else:
-                    messages.insert(0, {"role": "system", "content": psyche_injection})
+                _inject_system_addon_idempotent(messages, psyche_injection, sep="\n\n")
             except Exception as _psy_err:
                 logger.debug(f"[PSYCHE INJECTION] {_psy_err}")
             # ----------------------------------------------------
@@ -927,10 +937,7 @@ def call_nachapol_core(
                 subtext_injection = subtext_engine.get_subtext_prompt_injection(actual_query, messages)
                 if subtext_injection:
                     logger.info("🧠 [SUBTEXT ENGINE] Human psychology & literary subtext engaged.")
-                    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-                        messages[0]["content"] = str(messages[0].get("content", "")) + subtext_injection
-                    else:
-                        messages.insert(0, {"role": "system", "content": subtext_injection})
+                    _inject_system_addon_idempotent(messages, subtext_injection)
             except Exception as _subtext_err:
                 logger.debug(f"[SUBTEXT INJECTION] {_subtext_err}")
             # ----------------------------------------------------
@@ -943,10 +950,7 @@ def call_nachapol_core(
                 anatomy_injection = system_anatomy_engine.get_anatomy_prompt_injection(actual_query)
                 if anatomy_injection:
                     logger.info("🩺 [SYSTEM ANATOMY] Introspection grounding engaged for self-query.")
-                    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-                        messages[0]["content"] = str(messages[0].get("content", "")) + anatomy_injection
-                    else:
-                        messages.insert(0, {"role": "system", "content": anatomy_injection})
+                    _inject_system_addon_idempotent(messages, anatomy_injection)
             except Exception as _anat_err:
                 logger.debug(f"[SYSTEM ANATOMY] {_anat_err}")
             # ----------------------------------------------------
@@ -959,10 +963,7 @@ def call_nachapol_core(
                 grounding_injection = grounding_engine.get_grounding_prompt_injection(actual_query)
                 if grounding_injection:
                     logger.info("📡 [GROUNDING ENGINE] Live world intel grounding engaged.")
-                    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
-                        messages[0]["content"] = str(messages[0].get("content", "")) + grounding_injection
-                    else:
-                        messages.insert(0, {"role": "system", "content": grounding_injection})
+                    _inject_system_addon_idempotent(messages, grounding_injection)
             except Exception as _ground_err:
                 logger.debug(f"[GROUNDING ENGINE] {_ground_err}")
             # ----------------------------------------------------
@@ -997,18 +998,22 @@ def call_nachapol_core(
                 }.get(GLOBAL_PRIMARY_ENGINE, GLOBAL_PRIMARY_ENGINE)
                 return {"content": f"ปัจจุบันระบบกำลังใช้ {engine_name} เป็นแกนประมวลผลหลักครับเจ้านาย", "tool_calls": []}
 
-            # 2. สลับไป Gemini (รองรับทุกสำนวน)
+            # 2. สลับไป Gemini (เฉพาะคำสั่งสั่งสลับ/เปลี่ยนโมเดลชัดเจน ไม่ดักประโยคคำถามทั่วไปที่มีคำว่า 'ใช้')
+            explicit_switch_phrases = (
+                "สลับโมเดล", "เปลี่ยนโมเดล", "สลับไป", "เปลี่ยนไป", "เปลี่ยนเป็น", "สลับเป็น",
+                "ใช้โมเดล", "ย้ายไปใช้", "กลับไปใช้", "switch to", "switch model", "use model",
+            )
+            is_switch_action = any(k in query_lower for k in explicit_switch_phrases) and len(query_lower) <= 80
             is_gemini_target = any(k in query_lower for k in ["gemini", "เจมินาย", "เจมินี่", "เจมินิ"])
-            is_switch_action = any(k in query_lower for k in ["สลับ", "เปลี่ยน", "ใช้", "switch", "use", "เลือก", "เอา"])
             
             if is_gemini_target and is_switch_action:
                 set_active_model("gemini")
                 gemini_display = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
                 return {"content": f"ระบบสลับไปใช้ Google Gemini ({gemini_display}) เป็นแกนประมวลผลหลักเรียบร้อยแล้วครับเจ้านาย", "tool_calls": []}
 
-            # 3. สลับไป Groq / GPT 120B (รองรับทุกสำนวน)
+            # 3. สลับไป Groq / GPT 120B
             is_groq_target = any(k in query_lower for k in ["groq", "กร็อก", "กล็อก", "gpt", "จีพีที", "120b", "openai"])
-            if is_groq_target and any(k in query_lower for k in ["สลับ", "เปลี่ยน", "ใช้", "กลับ", "switch", "use", "เลือก", "เอา"]):
+            if is_groq_target and is_switch_action:
                 set_active_model("groq")
                 groq_name = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").split("/")[-1]
                 return {"content": f"ระบบสลับไปใช้ Groq Cloud ({groq_name}) เป็นแกนประมวลผลหลักเรียบร้อยแล้วครับเจ้านาย", "tool_calls": []}
@@ -1063,9 +1068,18 @@ def call_nachapol_core(
             if any(k in query_lower for k in ["เช็คโควต้า", "ดูโควต้า", "โควต้า", "quota", "เช็คapi", "ดูapi", "เช็ค api", "ดู api", "การใช้งานโมเดล"]):
                 try:
                     from modules.ai_quota_tracker import get_summary_text, get_gauge_values
-                    from modules.dynamic_island import send_usage_gauge
+                    from jarvis_core.event_bus import get_event_bus, get_service_registry
+
                     g_pct, m_pct, o_pct = get_gauge_values()
-                    send_usage_gauge(g_pct, m_pct, o_pct)
+                    # Decoupled via EventBus / ServiceRegistry (breaks Circular Cycle #1 with dynamic_island)
+                    get_event_bus().publish(
+                        "ui.usage_gauge",
+                        {"groq_pct": g_pct, "gemini_pct": m_pct, "ollama_pct": o_pct},
+                        source="ai_router",
+                    )
+                    gauge_fn = get_service_registry().get("send_usage_gauge")
+                    if callable(gauge_fn):
+                        gauge_fn(g_pct, m_pct, o_pct)
                     return {"content": get_summary_text(), "tool_calls": []}
                 except Exception as q_err:
                     logger.error(f"[QUOTA] Error in quota reflex: {q_err}")
@@ -1228,8 +1242,16 @@ def call_nachapol_core(
             import logging
             logging.getLogger("JarvisRouter").info("🕵️ [DARK MODE] Offensive Cyber command detected. Routing to Local Uncensored Model (qwen-uncensored).")
             primary = "ollama"
-            
-        fallback_sequence = [primary] + [e for e in engines if e != primary]
+
+        # Privacy Guardrail (MASTER_DIRECTIVE Section 5):
+        # Do NOT silently transmit local-mode or dark-mode prompts to Cloud APIs on local engine failure
+        # unless ALLOW_LOCAL_TO_CLOUD_FAILOVER=true is explicitly authorized.
+        allow_cloud_failover = os.getenv("ALLOW_LOCAL_TO_CLOUD_FAILOVER", "false").lower() in ("true", "1", "yes")
+        if (primary in ("ollama", "jarviscore") or is_offensive_cyber) and not allow_cloud_failover:
+            local_only = ("ollama", "jarviscore")
+            fallback_sequence = [primary] + [e for e in local_only if e != primary and e in engines]
+        else:
+            fallback_sequence = [primary] + [e for e in engines if e != primary]
 
         last_error = None
         for engine_key in fallback_sequence:
@@ -1294,3 +1316,59 @@ async def call_groq_stream_async(messages, model=None):
                 yield chunk.choices[0].delta.content
     except Exception as e:
         yield f"เกิดข้อผิดพลาดในการเชื่อมต่อ Groq: {e}"
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Phase B: Unified Provider Router Facade (MASTER_DIRECTIVE Section 5)
+# ──────────────────────────────────────────────────────────────────────────────
+
+def get_provider_capabilities() -> Dict[str, Any]:
+    """Return discovered capabilities across all registered unified AI providers."""
+    from jarvis_core.providers import get_router_engine
+
+    return get_router_engine().discover_capabilities()
+
+
+def get_router_health_status() -> Dict[str, Any]:
+    """Return live provider circuits, queue depth, concurrency, and latency EWMA."""
+    from jarvis_core.providers import get_router_engine
+
+    return get_router_engine().get_provider_status()
+
+
+def route_with_unified_providers(
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Any]] = None,
+    model: Optional[str] = None,
+    preferred_provider: Optional[str] = None,
+    require_vision: bool = False,
+    require_tools: bool = False,
+    require_structured: bool = False,
+    privacy_local_only: bool = False,
+    complexity_tier: int = 2,
+    cost_budget_tier: int = 3,
+    timeout_sec: float = 30.0,
+) -> Dict[str, Any]:
+    """
+    Route a request through the Phase B IntelligentRouterEngine with hardware-aware
+    scoring, bounded retries, circuit breakers, and strict privacy boundaries.
+    """
+    from jarvis_core.providers import ProviderRequest, get_router_engine
+
+    req = ProviderRequest(
+        messages=messages,
+        tools=tools,
+        model=model,
+        preferred_provider=preferred_provider or get_active_model(),
+        require_vision=require_vision,
+        require_tools=require_tools or bool(tools),
+        require_structured=require_structured,
+        privacy_local_only=privacy_local_only,
+        complexity_tier=complexity_tier,
+        cost_budget_tier=cost_budget_tier,
+        timeout_sec=timeout_sec,
+    )
+    res = get_router_engine().route(req)
+    if isinstance(res, dict) and res.get("content"):
+        res["content"] = sanitize_thai_cadence(str(res["content"]))
+    return res

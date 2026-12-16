@@ -30,8 +30,16 @@ DANGEROUS_TOOLS = {
     "os_control",
     "format_disk",
     "delete_custom_tool",
+    "delete_custom_tool_operation",
     "flash_esp32_firmware",
     "manage_windows_processes",
+    "code_interpreter",
+    "run_custom_script",
+    "generate_new_tool",
+    "generate_new_tool_operation",
+    "self_patch_system",
+    "self_patch_system_operation",
+    "auto_evolve_tool_from_vision",
 }
 
 CRITICAL_CMD_PATTERNS = [
@@ -84,6 +92,15 @@ def request_approval(action: str, detail: str, timeout_sec: float = 25.0) -> boo
     Blocks thread until user clicks [Allow] / [Deny] or timeout expires.
     Returns True if ALLOWED, False if DENIED or TIMED OUT.
     """
+    env_timeout = os.getenv("JARVIS_APPROVAL_TIMEOUT_SEC")
+    if env_timeout:
+        try:
+            timeout_sec = max(0.05, float(env_timeout))
+        except ValueError:
+            pass
+    elif os.getenv("PYTEST_CURRENT_TEST") and os.getenv("JARVIS_TEST_LIVE_APPROVAL") != "1":
+        timeout_sec = min(timeout_sec, 0.25)
+
     req_id = f"req_{uuid.uuid4().hex[:6]}"
     os.makedirs(CACHE_DIR, exist_ok=True)
     
@@ -103,25 +120,41 @@ def request_approval(action: str, detail: str, timeout_sec: float = 25.0) -> boo
     }
     _write_state(payload)
 
-    # Trigger Dynamic Island HUD event banner
+    # Trigger Dynamic Island HUD event banner via EventBus / ServiceRegistry (breaks Circular Cycle #2)
     try:
-        from modules.dynamic_island import send_agent_event
+        from jarvis_core.event_bus import get_event_bus, get_service_registry
+
         display_agent = "Security Gate"
-        send_agent_event(
-            agent=display_agent,
-            status="request",
-            detail=f"{clean_detail}",
-            buttons="allow_deny"
+        get_event_bus().publish(
+            "security.approval_requested",
+            {
+                "request_id": req_id,
+                "agent": display_agent,
+                "action": action,
+                "detail": clean_detail,
+                "buttons": "allow_deny",
+            },
+            source="security_approval_gate",
         )
-        logger.info(f"[SECURITY GATE] Sent approval request '{req_id}' for '{action}' to Dynamic Island HUD")
+        send_agent_event_fn = get_service_registry().get("send_agent_event")
+        if callable(send_agent_event_fn):
+            send_agent_event_fn(
+                agent=display_agent,
+                status="request",
+                detail=f"{clean_detail}",
+                buttons="allow_deny",
+            )
+            logger.info(f"[SECURITY GATE] Sent approval request '{req_id}' for '{action}' to Dynamic Island HUD")
     except Exception as e:
         logger.error(f"[SECURITY GATE] Failed to dispatch HUD event: {e}")
 
-    # Mirror interactive [Allow]/[Deny] approval card to Discord system-alerts (optional)
+    # Mirror interactive [Allow]/[Deny] approval card to Discord via ServiceRegistry (breaks Circular Cycle #3)
     try:
-        from modules.jarvis_discord_adapter import get_discord_adapter
-        discord_adapter = get_discord_adapter()
-        if discord_adapter and discord_adapter.is_active:
+        from jarvis_core.event_bus import get_service_registry
+
+        discord_getter = get_service_registry().get("get_discord_adapter")
+        discord_adapter = discord_getter() if callable(discord_getter) else get_service_registry().get("discord_adapter")
+        if discord_adapter and getattr(discord_adapter, "is_active", False):
             discord_adapter.send_security_approval_request(req_id=req_id, action=action, detail=detail)
     except Exception as e:
         logger.debug(f"[SECURITY GATE] Optional Discord approval mirror skipped: {e}")

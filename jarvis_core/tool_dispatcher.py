@@ -41,28 +41,44 @@ def format_tool_response(name: str, result: Any, status: str = "success") -> str
     return str(result)
 
 
+_SENSITIVE_ARG_KEYS = {"password", "passwd", "token", "secret", "api_key", "apikey", "pin", "authorization"}
+
+
+def _redact_args_for_log(args: Any) -> Any:
+    if not isinstance(args, dict):
+        return args
+    redacted = {}
+    for k, v in args.items():
+        if any(s in str(k).lower() for s in _SENSITIVE_ARG_KEYS):
+            redacted[k] = "***REDACTED***"
+        else:
+            redacted[k] = v
+    return redacted
+
+
 def guardrail_validation(tool_name: str, args: dict) -> Optional[str]:
-    """Safety guardrail validation before tool execution with Live Dynamic Island Approval Gate."""
+    """Safety guardrail validation before tool execution with Live Dynamic Island Approval Gate (Fail-Closed)."""
     global EMERGENCY_STOP_FLAG
     if EMERGENCY_STOP_FLAG:
         raise PermissionError(f"[SENTINEL] ปฏิเสธการรัน {tool_name} เนื่องจากระบบอยู่ในสถานะ EMERGENCY STOP")
 
     # ----------------------------------------------------
     # JARVIS Cyber-Defense Layer: Dynamic Island Approval Gate
+    # Never trust LLM-supplied 'user_confirmed' or 'force_execute' arguments.
     # ----------------------------------------------------
     try:
         from modules.security_approval_gate import is_dangerous_action, request_approval
-        is_danger, danger_desc = is_dangerous_action(tool_name, args)
+        safe_args = args if isinstance(args, dict) else {}
+        is_danger, danger_desc = is_dangerous_action(tool_name, safe_args)
         if is_danger:
-            is_confirmed = args.get("user_confirmed", False) or args.get("force_execute", False)
-            if not is_confirmed:
-                logger.warning(f"[SECURITY ALERT] Requesting HUD approval for {tool_name}: {danger_desc}")
-                approved = request_approval(tool_name, danger_desc, timeout_sec=25.0)
-                if not approved:
-                    return f"⚠️ [SECURITY PROTOCOL] ACTION BLOCKED: เจ้านายปฏิเสธหรือคำขอหมดเวลา ไม่อนุญาตให้รันคำสั่ง '{tool_name}' ({danger_desc}) ผ่านระบบความปลอดภัย Dynamic Island"
-                logger.info(f"[SECURITY GATE] Action '{tool_name}' approved by user via Dynamic Island.")
+            logger.warning(f"[SECURITY ALERT] Requesting HUD approval for {tool_name}: {danger_desc}")
+            approved = request_approval(tool_name, danger_desc, timeout_sec=25.0)
+            if not approved:
+                return f"⚠️ [SECURITY PROTOCOL] ACTION BLOCKED: เจ้านายปฏิเสธหรือคำขอหมดเวลา ไม่อนุญาตให้รันคำสั่ง '{tool_name}' ({danger_desc}) ผ่านระบบความปลอดภัย Dynamic Island"
+            logger.info(f"[SECURITY GATE] Action '{tool_name}' approved by user via Dynamic Island.")
     except Exception as e:
-        logger.error(f"[SECURITY GATE] Error during security approval check: {e}")
+        logger.error(f"[SECURITY GATE] Error during security approval check (Fail-Closed): {e}")
+        return f"⚠️ [SECURITY PROTOCOL] ACTION BLOCKED: ระบบตรวจสอบความปลอดภัยขัดข้อง จึงระงับการรันคำสั่ง '{tool_name}' เพื่อความปลอดภัย ({e})"
 
     return None
 
@@ -95,7 +111,7 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
             args = {"input": args}
 
     increment_metric("tools_executed")
-    logger.info(f"Dispatching tool: '{name}' with args: {args}")
+    logger.info(f"Dispatching tool: '{name}' with args: {_redact_args_for_log(args)}")
 
     # Check guardrails
     try:

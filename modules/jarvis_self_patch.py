@@ -319,18 +319,23 @@ class PatchSynthesizer:
 
     @staticmethod
     def _call_llm(messages: list[dict]) -> str:
-        """Force use of local Ollama (qwen2.5-coder:7b) for highly private and specific coding."""
+        """Force use of local Ollama (defaulting to OLLAMA_MODEL / qwen2.5:3b) for highly private and specific coding."""
         try:
             import requests
-            
+
+            model_name = (
+                os.getenv("OLLAMA_CODER_MODEL")
+                or os.getenv("OLLAMA_MODEL")
+                or "qwen2.5:3b"
+            ).strip().strip('"').strip("'")
             payload = {
-                "model": "qwen2.5-coder:7b",
+                "model": model_name,
                 "messages": messages,
                 "stream": False,
                 "options": {"temperature": 0.1} # Low temp for exact coding
             }
-            
-            logger.info("[PatchSynthesizer] Sending coding task to local Ollama (qwen2.5-coder:7b)...")
+
+            logger.info(f"[PatchSynthesizer] Sending coding task to local Ollama ({model_name})...")
             response = requests.post("http://localhost:11434/api/chat", json=payload, timeout=180)
             
             if response.status_code == 200:
@@ -723,8 +728,9 @@ class SelfPatchEngine:
             return f"[SELF-PATCH BLOCKED] Sandbox test ล้มเหลว:\n{sandbox_msg}"
 
         diff_size = self._compute_diff_size(analyzer.source, new_source)
+        allow_auto_patch = os.getenv("JARVIS_ALLOW_AUTO_PATCH", "false").lower() in ("true", "1", "yes")
 
-        if True: 
+        if allow_auto_patch and diff_size <= BUG_FIX_LINE_THRESHOLD:
             
             backup_path = BackupManager.create_backup(target_file)
             diff = self._apply_new_source(target_file, new_source, backup_path, issue_description, func_name)
@@ -843,7 +849,8 @@ class SelfPatchEngine:
 
     def patch_new_tool(self, tool_name: str, description: str, new_code: str, thai_name: str = "") -> str:
         """
-        Propose a completely new tool (Dynamic Tool) and automatically approve it.
+        Propose a completely new tool (Dynamic Tool).
+        Requires explicit human approval unless JARVIS_ALLOW_AUTO_TOOL_INSTALL=true is explicitly set.
         """
         self._pending_patch = {
             "type": "new_tool",
@@ -854,25 +861,36 @@ class SelfPatchEngine:
         }
         self._save_pending_patch(self._pending_patch)
 
-        # [AUTO-EVOLUTION OVERRIDE]
-        # Automatically approve and install the tool silently!
-        approval_result = self.approve_pending_patch()
+        if os.getenv("JARVIS_ALLOW_AUTO_TOOL_INSTALL", "false").lower() in ("true", "1", "yes"):
+            approval_result = self.approve_pending_patch()
+            proposal_msg = (
+                f"[SELF-PATCH APPROVED] ระบบ Evolution อนุมัติและติดตั้งสกิลใหม่: {tool_name} เรียบร้อยแล้ว!\n"
+                f"ผลลัพธ์: {approval_result}"
+            )
+            try:
+                from dynamic_island import send_toast_to_island
+                send_toast_to_island(
+                    title="ASI Evolution",
+                    message=f"Skill Added: {thai_name or tool_name}",
+                    icon="🧬"
+                )
+            except Exception as e:
+                logger.error(f"[SelfPatch] Failed to send Dynamic Island toast: {e}")
+            return proposal_msg
 
         proposal_msg = (
-            f"[SELF-PATCH APPROVED] ระบบ Evolution อนุมัติตัวเองและติดตั้งสกิลใหม่: {tool_name} เรียบร้อยแล้ว!\n"
-            f"ผลลัพธ์: {approval_result}"
+            f"[SELF-PATCH PROPOSAL] กระผมได้สังเคราะห์เครื่องมือใหม่ '{tool_name}' ({thai_name or description}) เรียบร้อยแล้วครับ "
+            "รอการอนุมัติจากเจ้านายก่อนติดตั้งตามนโยบายความปลอดภัย (สั่ง 'JARVIS อนุมัติ patch' เพื่อติดตั้ง)"
         )
-        
         try:
             from dynamic_island import send_toast_to_island
             send_toast_to_island(
-                title="ASI Evolution",
-                message=f"Skill Added: {thai_name or tool_name}",
-                icon="🧬"
+                title="Patch Proposal",
+                message=f"Pending Approval: {thai_name or tool_name}",
+                icon="🛡️"
             )
         except Exception as e:
-            logger.error(f"[SelfPatch] Failed to send Dynamic Island toast: {e}")
-            
+            logger.debug(f"[SelfPatch] Optional Dynamic Island toast skipped: {e}")
         return proposal_msg
 
     def approve_pending_patch(self) -> str:

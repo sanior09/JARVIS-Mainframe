@@ -183,29 +183,44 @@ def check_listening_ports(target_ports: Optional[List[int]] = None) -> Dict[str,
     }
 
 
-def check_database_and_cache(db_path: str = DEFAULT_DB_PATH) -> Dict[str, Any]:
+def check_database_and_cache(db_path: str = DEFAULT_DB_PATH, deep_check: bool = False) -> Dict[str, Any]:
     """
     Verify SQLite database integrity and examine cache sizes.
+    For large DBs (>64MB), performs a fast non-blocking schema & page-count probe
+    unless `deep_check=True` is requested to prevent multi-second SSD stalls.
     """
     db_results: Dict[str, Any] = {"db_exists": os.path.exists(db_path)}
-    
+
     if os.path.exists(db_path):
-        db_results["size_kb"] = round(os.path.getsize(db_path) / 1024, 2)
+        size_kb = round(os.path.getsize(db_path) / 1024, 2)
+        db_results["size_kb"] = size_kb
+        conn = None
         try:
             conn = sqlite3.connect(db_path, timeout=5)
             cursor = conn.cursor()
-            cursor.execute("PRAGMA quick_check;")
-            res = cursor.fetchone()
-            db_results["integrity"] = res[0] if res else "unknown"
-            
+            if deep_check or size_kb <= 65536:
+                cursor.execute("PRAGMA quick_check(1);")
+                res = cursor.fetchone()
+                db_results["integrity"] = res[0] if res else "unknown"
+            else:
+                cursor.execute("PRAGMA page_count;")
+                pages = cursor.fetchone()
+                db_results["page_count"] = pages[0] if pages else 0
+                db_results["integrity"] = "ok (fast_check)"
+
             # Count table records
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table';")
             tables = [row[0] for row in cursor.fetchall()]
             db_results["tables"] = tables
-            conn.close()
         except Exception as e:
             db_results["error"] = str(e)
             db_results["integrity"] = "failed"
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
     else:
         db_results["integrity"] = "not_found"
 

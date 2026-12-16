@@ -14,7 +14,7 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, BASE_DIR)
 load_dotenv(os.path.join(BASE_DIR, ".env"))
 
-from jarvis_self_patch import SelfPatchEngine
+from jarvis_self_patch import BackupManager, SelfPatchEngine
 
 def extract_last_error():
     log_path = os.path.join(BASE_DIR, "reports", "agent_core.log") if os.path.exists(os.path.join(BASE_DIR, "reports", "agent_core.log")) else os.path.join(BASE_DIR, "agent_core.log")
@@ -98,7 +98,13 @@ def run_auto_healer():
     if func_name:
         issue_description = f"CRITICAL CRASH DETECTED:\n\n{error_trace}\n\nPlease fix the bug in {func_name}."
         print(f"[Auto-Healer] Initiating Patch Sequence for {func_name}...")
-        
+        pre_backup_path = None
+        if valid_before and os.path.exists(target_main):
+            try:
+                pre_backup_path = BackupManager.create_backup(target_main)
+            except Exception as bk_err:
+                print(f"[Auto-Healer] Warning: Pre-patch backup creation failed: {bk_err}")
+
         try:
             result = engine.patch_bug(issue_description, func_name)
             print(f"[Auto-Healer] Engine Response: {result}")
@@ -111,7 +117,15 @@ def run_auto_healer():
             else:
                 print(f"[Auto-Healer] CRITICAL: Post-patch syntax check failed: {msg_after}")
                 print("[Auto-Healer] Triggering Emergency Rollback from backup...")
-                log_healing_incident(func_name, "SYNTAX_FAILED", msg_after)
+                rolled_back = False
+                if pre_backup_path:
+                    rolled_back = BackupManager.rollback(pre_backup_path)
+                else:
+                    backups = BackupManager.list_backups()
+                    if backups:
+                        rolled_back = BackupManager.rollback(backups[0])
+                status_tag = "SYNTAX_FAILED_ROLLED_BACK" if rolled_back else "SYNTAX_FAILED_NO_BACKUP"
+                log_healing_incident(func_name, status_tag, msg_after)
         except Exception as e:
             print(f"[Auto-Healer] Execution exception during auto-patch: {e}")
             log_healing_incident(func_name, "EXCEPTION", str(e))

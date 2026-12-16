@@ -32,17 +32,19 @@ class ThreadSafeDB:
         cached_statements: int = 128,
         uri: bool = False
     ) -> _LockedConnection:
-        conn = _core_sqlite3.connect(
-            database,
-            timeout=timeout,
-            detect_types=detect_types,
-            isolation_level=isolation_level,
-            check_same_thread=False,
-            factory=factory,
-            cached_statements=cached_statements,
-            uri=uri
-        )
-        conn.execute("PRAGMA journal_mode=WAL;")
+        with cls._lock:
+            conn = _core_sqlite3.connect(
+                database,
+                timeout=timeout,
+                detect_types=detect_types,
+                isolation_level=isolation_level,
+                check_same_thread=False,
+                factory=factory,
+                cached_statements=cached_statements,
+                uri=uri
+            )
+            if database != ":memory:":
+                conn.execute("PRAGMA journal_mode=WAL;")
         return _LockedConnection(conn, cls._lock)
 
 
@@ -78,10 +80,13 @@ class _LockedConnection:
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        if exc_type is not None:
-            self.rollback()
-        else:
-            self.commit()
+        try:
+            if exc_type is not None:
+                self.rollback()
+            else:
+                self.commit()
+        finally:
+            self.close()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._conn, name)

@@ -161,11 +161,15 @@ class CognitiveLoop:
         ]
 
         try:
-            # We import here to avoid circular imports during boot
-            from jarvis import call_nachapol_core, TOOLS_DEFINITION, ESSENTIAL_TOOL_NAMES, execute_tool_call
-            
+            # Decoupled via jarvis_core + ServiceRegistry (breaks Circular Cycle #7 with jarvis.py)
+            from jarvis_core.ai_router import call_nachapol_core
+            from jarvis_core.event_bus import get_service_registry
+            from jarvis_core.tool_dispatcher import execute_tool_call
+            from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+            essential_names = get_service_registry().get("ESSENTIAL_TOOL_NAMES") or []
             # Add vision and swarm tools to the essential list for the subconscious to use
-            subconscious_tools = set(ESSENTIAL_TOOL_NAMES)
+            subconscious_tools = set(essential_names)
             subconscious_tools.update(["research_topic", "swarm_develop_project"])
             
             active_tools = [t for t in TOOLS_DEFINITION if t.get("function", {}).get("name") in subconscious_tools]

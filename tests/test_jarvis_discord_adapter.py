@@ -200,15 +200,22 @@ def test_auto_role_on_member_join():
 
 
 def test_clear_command_preserves_welcome_embed_and_bypasses_llm():
+    import time as _time
     chat_mock = MagicMock(return_value="should not be called")
     adapter = JarvisDiscordAdapter(chat_handler=chat_mock, token="fake-token-for-test")
     adapter._clear_toast_delay = 0.0
 
+    # Generate fresh Discord snowflake IDs (< 14 days old) so bulk-delete path is deterministically tested
+    now_ms = int(_time.time() * 1000)
+    sf_1 = str(((now_ms - 10_000) - 1420070400000) << 22 | 1)
+    sf_2 = str(((now_ms - 20_000) - 1420070400000) << 22 | 2)
+    sf_welcome = str(((now_ms - 60_000) - 1420070400000) << 22 | 3)
+
     # Mock GET messages, POST bulk-delete, POST toast
     fake_messages = [
-        {"id": "1573298987933372477", "author": {"id": "b1", "bot": True}, "content": "hi", "embeds": [], "pinned": False},
-        {"id": "1573298575465779323", "author": {"id": "u1", "bot": False}, "content": "!clear", "embeds": [], "pinned": False},
-        {"id": "1573292071094325259", "author": {"id": "b1", "bot": True}, "content": "", "embeds": [{"title": "WELCOME"}], "pinned": False},
+        {"id": sf_1, "author": {"id": "b1", "bot": True}, "content": "hi", "embeds": [], "pinned": False},
+        {"id": sf_2, "author": {"id": "u1", "bot": False}, "content": "!clear", "embeds": [], "pinned": False},
+        {"id": sf_welcome, "author": {"id": "b1", "bot": True}, "content": "", "embeds": [{"title": "WELCOME"}], "pinned": False},
     ]
 
     def fake_request(method, url, headers=None, json=None, timeout=15.0):
@@ -229,7 +236,7 @@ def test_clear_command_preserves_welcome_embed_and_bypasses_llm():
     with patch("modules.jarvis_discord_adapter.requests.request", side_effect=fake_request) as mock_req:
         assert adapter.initialize(config={"start_gateway": False, "skip_verify": True}) is True
         adapter._process_incoming_message({
-            "id": "1573298575465779323",
+            "id": sf_2,
             "channel_id": "ch_cmd",
             "guild_id": "g1",
             "author": {"id": "u1", "username": "neon63445654", "bot": False},
@@ -239,8 +246,8 @@ def test_clear_command_preserves_welcome_embed_and_bypasses_llm():
         bulk_calls = [c for c in mock_req.call_args_list if "/bulk-delete" in c.kwargs["url"]]
         assert len(bulk_calls) == 1
         deleted_ids = bulk_calls[0].kwargs["json"]["messages"]
-        assert "1573292071094325259" not in deleted_ids  # Welcome Embed preserved!
-        assert set(deleted_ids) == {"1573298987933372477", "1573298575465779323"}
+        assert sf_welcome not in deleted_ids  # Welcome Embed preserved!
+        assert set(deleted_ids) == {sf_1, sf_2}
 
     adapter.shutdown(timeout=1.0)
 

@@ -84,9 +84,12 @@ try:
     print(f"Added {len(docs)} documents to personal_memories collection.")
     
     # In jarvis_longterm_memory
+    # jarvis_longterm_memory uses the 64-dim FallbackDenseEmbedding (not Chroma's default 384-dim)
+    from jarvis_core.learning.semantic_memory import FallbackDenseEmbedding
     lt_col = client.get_or_create_collection('jarvis_longterm_memory')
     lt_ids = [f"lt_fact_{ts}_{i}" for i in range(len(docs))]
-    lt_col.add(documents=docs, metadatas=metas, ids=lt_ids)
+    lt_col.add(documents=docs, metadatas=metas, ids=lt_ids,
+               embeddings=[FallbackDenseEmbedding.embed_text(d) for d in docs])
     print(f"Added {len(docs)} documents to jarvis_longterm_memory collection.")
 
 except Exception as err:

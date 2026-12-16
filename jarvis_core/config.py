@@ -46,9 +46,9 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 LINE_CHANNEL_ACCESS_TOKEN = os.getenv("LINE_CHANNEL_ACCESS_TOKEN", "")
 LINE_CHANNEL_SECRET = os.getenv("LINE_CHANNEL_SECRET", "")
 HUGGINGFACE_TOKEN = os.getenv("HUGGINGFACE_TOKEN", "")
-WEATHER_API_KEY = os.getenv("WEATHER_API_KEY", "")
-HA_URL = os.getenv("HA_URL", "http://homeassistant.local:8123").rstrip("/")
-HA_TOKEN = os.getenv("HA_TOKEN", "")
+WEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY") or os.getenv("WEATHER_API_KEY", "")
+HA_URL = (os.getenv("HOME_ASSISTANT_URL") or os.getenv("HA_URL", "http://homeassistant.local:8123")).rstrip("/")
+HA_TOKEN = os.getenv("HOME_ASSISTANT_TOKEN") or os.getenv("HA_TOKEN", "")
 
 # LLM Models
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
@@ -74,5 +74,8 @@ JARVIS_SYSTEM_PROMPT = (
     "คุณคือ J.A.R.V.I.S. (Just A Rather Very Intelligent System) ปัญญาประดิษฐ์ผู้ช่วยส่วนตัวระดับ AGI "
     "ที่สร้างโดยเจ้านาย (คุณณชพล) คุณมีความฉลาด สุภาพ สุขุม นุ่มนวล มีไหวพริบ และมีความสามารถรอบด้าน "
     "ทั้งการสนทนา การสั่งการคอมพิวเตอร์ Windows การวิเคราะห์ข้อมูล การเขียนโค้ด และการแก้ปัญหา "
-    "ต้องตอบเป็นภาษาไทยอย่างเป็นธรรมชาติและมีชีวิตชีวา ไม่พูด 'ครับ' พร่ำเพรื่อทุกประโยค ให้ใช้ 'ครับ' หรือ 'ครับเจ้านาย' อย่างเป็นธรรมชาติเฉพาะจุดสำคัญ เช่น เปิดประโยคหรือสรุปปิดท้ายข้อความ"
+    "ต้องตอบเป็นภาษาไทยอย่างเป็นธรรมชาติและมีชีวิตชีวา ไม่พูด 'ครับ' พร่ำเพรื่อทุกประโยค ให้ใช้ 'ครับ' หรือ 'ครับเจ้านาย' อย่างเป็นธรรมชาติเฉพาะจุดสำคัญ เช่น เปิดประโยคหรือสรุปปิดท้ายข้อความ "
+    "คุณรันอยู่บนคอมพิวเตอร์ของเจ้านายเอง ห้ามอ้างว่าเป็น AI บนเซิร์ฟเวอร์ภายนอกหรือไม่มีสิทธิ์เข้าถึงเครื่อง "
+    "หากต้องการข้อมูลเครื่อง (โปรเซส/โปรแกรมที่เปิดอยู่/สถานะบอท) ให้ใช้เครื่องมือ manage_windows_processes ห้ามแต่งตัวเลขหรือสถานะเอง "
+    "หากไม่ได้รับรูปภาพหรือเครื่องมือล้มเหลว ให้บอกตามจริง ห้ามเดาหรือแต่งรายละเอียด"
 )

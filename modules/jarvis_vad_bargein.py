@@ -138,133 +138,155 @@ class AudioInteractionManager:
             return self._current_state
 
     def _audio_processing_worker(self) -> None:
-        """เธรดสำหรับอัดเสียงและประมวลผล VAD แบบ Real-time พร้อม Fast Barge-in"""
+        """เธรดสำหรับอัดเสียงและประมวลผล VAD แบบ Real-time พร้อม Fast Barge-in และ Auto-Reconnect"""
         if not sd:
             logging.error("[JARVIS VAD] sounddevice unavailable. VAD stopped.")
             self._is_running = False
             return
 
-        stream = None
-        try:
-            stream = sd.RawInputStream(
-                samplerate=self.sample_rate,
-                blocksize=self.chunk_size,
-                channels=1,
-                dtype="int16",
-            )
-            stream.start()
-            logging.info(f"[JARVIS VAD] Microphone listening thread active via sounddevice default mic (Mode: {'Silero' if self.vad_model else 'Adaptive RMS Energy'}).")
-            
-            if torch:
+        if torch:
+            try:
                 torch.set_num_threads(1)
-            
-            while self._is_running:
-                raw_data, _ = stream.read(self.chunk_size)
+            except Exception:
+                pass
 
-                audio_np = np.frombuffer(bytes(raw_data), dtype=np.int16).astype(np.float32)
-                rms_current = float(np.sqrt(np.mean(audio_np ** 2))) if audio_np.size else 0.0
-
-                # Speech detection: Silero neural prob or fast RMS energy
-                if self.vad_model and torch:
-                    norm_audio = audio_np / 32768.0
-                    audio_tensor = torch.from_numpy(norm_audio)
-                    with torch.no_grad():
-                        speech_prob = self.vad_model(audio_tensor, self.sample_rate).item()
+        reconnected = False
+        while self._is_running:
+            stream = None
+            try:
+                stream = sd.RawInputStream(
+                    samplerate=self.sample_rate,
+                    blocksize=self.chunk_size,
+                    channels=1,
+                    dtype="int16",
+                )
+                stream.start()
+                if reconnected:
+                    logging.info("[JARVIS VAD] Microphone stream reconnected cleanly.")
                 else:
-                    threshold = max(600.0, self._noise_floor * 2.2)
-                    speech_prob = 1.0 if rms_current > threshold else 0.0
+                    logging.info(f"[JARVIS VAD] Microphone listening thread active via sounddevice default mic (Mode: {'Silero' if self.vad_model else 'Adaptive RMS Energy'}).")
+                reconnected = True
 
-                current_time = time.time()
-                state = self.get_state()
-                state_val = getattr(state, "value", state)
-                is_jarvis_speaking = (state_val == InteractionState.SPEAKING.value)
+                while self._is_running:
+                    raw_data, _ = stream.read(self.chunk_size)
 
-                # Adaptively track background room noise floor even when Silero VAD is active
-                if not self._is_user_speaking and speech_prob < 0.35:
-                    self._noise_floor = max(120.0, 0.96 * self._noise_floor + 0.04 * min(rms_current, self._noise_floor * 2.0))
+                    audio_np = np.frombuffer(bytes(raw_data), dtype=np.int16).astype(np.float32)
+                    rms_current = float(np.sqrt(np.mean(audio_np ** 2))) if audio_np.size else 0.0
 
-                # Higher threshold + gate delay + RMS energy floor while speaking to prevent false triggers
-                time_since_speaking = current_time - self._speaking_started_at
-                in_echo_gate = is_jarvis_speaking and (time_since_speaking < self.barge_in_gate_delay)
-                effective_threshold = 0.92 if is_jarvis_speaking else self.confidence_threshold
-                min_rms_gate = max(350.0, self._noise_floor * 2.0) if is_jarvis_speaking else max(180.0, self._noise_floor * 1.45)
-                is_speech_frame = (speech_prob > effective_threshold) and (rms_current > min_rms_gate) and (not in_echo_gate)
+                    # Speech detection: Silero neural prob or fast RMS energy
+                    if self.vad_model and torch:
+                        norm_audio = audio_np / 32768.0
+                        audio_tensor = torch.from_numpy(norm_audio)
+                        with torch.no_grad():
+                            speech_prob = self.vad_model(audio_tensor, self.sample_rate).item()
+                    else:
+                        threshold = max(600.0, self._noise_floor * 2.2)
+                        speech_prob = 1.0 if rms_current > threshold else 0.0
 
-                if is_speech_frame:
-                    self._last_speech_time = current_time
-                    self._speech_streak += 1
-                    required_frames = self.min_barge_in_frames if is_jarvis_speaking else self.min_speech_frames
+                    current_time = time.time()
+                    state = self.get_state()
+                    state_val = getattr(state, "value", state)
+                    is_jarvis_speaking = (state_val == InteractionState.SPEAKING.value)
 
-                    if not self._is_user_speaking and self._speech_streak >= required_frames:
-                        self._is_user_speaking = True
-                        self._current_speech_max_rms = rms_current
-                        self._current_speech_start = current_time
+                    # Adaptively track background room noise floor even when Silero VAD is active
+                    if not self._is_user_speaking and speech_prob < 0.35:
+                        self._noise_floor = max(120.0, 0.96 * self._noise_floor + 0.04 * min(rms_current, self._noise_floor * 2.0))
 
-                        if is_jarvis_speaking:
-                            logging.warning(f"[JARVIS VAD] 🛑 BARGE-IN DETECTED! (prob={speech_prob:.2f}, t+{time_since_speaking:.2f}s) Stopping JARVIS playback immediately.")
-                            self.set_state(InteractionState.LISTENING)
-                            if self.on_barge_in:
+                    # Higher threshold + gate delay + RMS energy floor while speaking to prevent false triggers
+                    time_since_speaking = current_time - self._speaking_started_at
+                    in_echo_gate = is_jarvis_speaking and (time_since_speaking < self.barge_in_gate_delay)
+                    effective_threshold = 0.92 if is_jarvis_speaking else self.confidence_threshold
+                    min_rms_gate = max(350.0, self._noise_floor * 2.0) if is_jarvis_speaking else max(180.0, self._noise_floor * 1.45)
+                    is_speech_frame = (speech_prob > effective_threshold) and (rms_current > min_rms_gate) and (not in_echo_gate)
+
+                    if is_speech_frame:
+                        self._last_speech_time = current_time
+                        self._speech_streak += 1
+                        required_frames = self.min_barge_in_frames if is_jarvis_speaking else self.min_speech_frames
+
+                        if not self._is_user_speaking and self._speech_streak >= required_frames:
+                            self._is_user_speaking = True
+                            self._current_speech_max_rms = rms_current
+                            self._current_speech_start = current_time
+
+                            if is_jarvis_speaking:
+                                logging.warning(f"[JARVIS VAD] 🛑 BARGE-IN DETECTED! (prob={speech_prob:.2f}, t+{time_since_speaking:.2f}s) Stopping JARVIS playback immediately.")
+                                self.set_state(InteractionState.LISTENING)
+                                if self.on_barge_in:
+                                    try:
+                                        self.on_barge_in()
+                                    except Exception as be:
+                                        logging.error(f"[JARVIS VAD] Barge-in callback error: {be}")
+                            else:
+                                logging.info("[JARVIS VAD] Speech Started.")
+                                if self.on_speech_start:
+                                    try:
+                                        self.on_speech_start()
+                                    except Exception as se:
+                                        logging.error(f"[JARVIS VAD] Speech start callback error: {se}")
+
+                        if self._is_user_speaking and rms_current > getattr(self, '_current_speech_max_rms', 0.0):
+                            self._current_speech_max_rms = rms_current
+                    else:
+                        self._speech_streak = 0
+                        if self._is_user_speaking:
+                            if (current_time - self._last_speech_time) > self.silence_duration:
+                                self._is_user_speaking = False
+
+                                # --- AUDIO TONE ANALYSIS ---
                                 try:
-                                    self.on_barge_in()
-                                except Exception as be:
-                                    logging.error(f"[JARVIS VAD] Barge-in callback error: {be}")
-                        else:
-                            logging.info("[JARVIS VAD] Speech Started.")
-                            if self.on_speech_start:
-                                try:
-                                    self.on_speech_start()
-                                except Exception as se:
-                                    logging.error(f"[JARVIS VAD] Speech start callback error: {se}")
+                                    speech_duration = current_time - getattr(self, '_current_speech_start', current_time) - self.silence_duration
+                                    max_rms = getattr(self, '_current_speech_max_rms', 0.0)
+                                    relative_loudness = max_rms / max(150.0, self._noise_floor)
 
-                    if self._is_user_speaking and rms_current > getattr(self, '_current_speech_max_rms', 0.0):
-                        self._current_speech_max_rms = rms_current
-                else:
-                    self._speech_streak = 0
-                    if self._is_user_speaking:
-                        if (current_time - self._last_speech_time) > self.silence_duration:
-                            self._is_user_speaking = False
-
-                            # --- AUDIO TONE ANALYSIS ---
-                            try:
-                                speech_duration = current_time - getattr(self, '_current_speech_start', current_time) - self.silence_duration
-                                max_rms = getattr(self, '_current_speech_max_rms', 0.0)
-                                relative_loudness = max_rms / max(150.0, self._noise_floor)
-
-                                tone = "neutral"
-                                # Ignore brief bursts (< 2.0s) so short commands or room noises don't skew mood state
-                                if speech_duration < 2.0:
                                     tone = "neutral"
-                                elif relative_loudness > 6.5 and 2.0 <= speech_duration < 3.5:
-                                    tone = "stressed"  # Genuine loud urgency
-                                elif relative_loudness < 2.2 and speech_duration > 3.5:
-                                    tone = "relaxed"   # Soft and elongated
-                                elif relative_loudness > 4.0 and speech_duration >= 2.8:
-                                    tone = "focused"   # Loud and steady (explaining intensely)
+                                    # Ignore brief bursts (< 2.0s) so short commands or room noises don't skew mood state
+                                    if speech_duration < 2.0:
+                                        tone = "neutral"
+                                    elif relative_loudness > 6.5 and 2.0 <= speech_duration < 3.5:
+                                        tone = "stressed"  # Genuine loud urgency
+                                    elif relative_loudness < 2.2 and speech_duration > 3.5:
+                                        tone = "relaxed"   # Soft and elongated
+                                    elif relative_loudness > 4.0 and speech_duration >= 2.8:
+                                        tone = "focused"   # Loud and steady (explaining intensely)
 
-                                if tone != "neutral":
-                                    from jarvis_mood import update_mood_from_audio
-                                    update_mood_from_audio(tone)
-                            except Exception as te:
-                                logging.debug(f"[JARVIS VAD] Tone analysis error: {te}")
-                            # ---------------------------
+                                    if tone != "neutral":
+                                        from jarvis_mood import update_mood_from_audio
+                                        update_mood_from_audio(tone)
+                                except Exception as te:
+                                    logging.debug(f"[JARVIS VAD] Tone analysis error: {te}")
+                                # ---------------------------
 
-                            logging.info(f"[JARVIS VAD] Speech Ended (Silence duration: {self.silence_duration}s).")
-                            if self.on_speech_end:
-                                try:
-                                    self.on_speech_end()
-                                except Exception as ee:
-                                    logging.error(f"[JARVIS VAD] Speech end callback error: {ee}")
-                                
-        except Exception as e:
-            logging.error(f"[JARVIS VAD] Audio processing error: {e}")
-        finally:
-            if stream is not None:
+                                logging.info(f"[JARVIS VAD] Speech Ended (Silence duration: {self.silence_duration}s).")
+                                if self.on_speech_end:
+                                    try:
+                                        self.on_speech_end()
+                                    except Exception as ee:
+                                        logging.error(f"[JARVIS VAD] Speech end callback error: {ee}")
+
+            except Exception as e:
+                if not self._is_running:
+                    break
                 try:
-                    stream.stop()
-                    stream.close()
+                    logging.warning(f"[JARVIS VAD] Microphone stream interrupted ({e}); retrying in 3s...")
                 except Exception:
                     pass
+                for _ in range(30):
+                    if not self._is_running:
+                        break
+                    time.sleep(0.1)
+            finally:
+                if stream is not None:
+                    try:
+                        stream.stop()
+                        stream.close()
+                    except Exception:
+                        pass
+
+        try:
             logging.info("[JARVIS VAD] Microphone thread stopped.")
+        except Exception:
+            pass
 
     def start(self) -> None:
         """เริ่มระบบ VAD ในเบื้องหลัง"""

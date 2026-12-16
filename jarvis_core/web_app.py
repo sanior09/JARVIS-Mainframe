@@ -29,7 +29,15 @@ def create_app() -> Flask:
         static_folder=STATIC_DIR,
         template_folder=TEMPLATES_DIR,
     )
-    CORS(app)
+    allowed_origins = [
+        o.strip()
+        for o in os.getenv(
+            "JARVIS_CORS_ORIGINS",
+            "http://127.0.0.1:5050,http://localhost:5050",
+        ).split(",")
+        if o.strip()
+    ]
+    CORS(app, origins=allowed_origins)
 
     # ----------------------------------------------------
     # JARVIS Cyber-Defense Layer: Network & API Security
@@ -51,9 +59,13 @@ def create_app() -> Flask:
             if request.path in ["/", "/favicon.ico"] or request.path.startswith("/temp_images/"):
                 return
             
-            token = request.headers.get("X-Jarvis-Security-Token")
-            expected_token = os.environ.get("JARVIS_SECURITY_TOKEN", "strict-jarvis-auth-token")
-            if token != expected_token:
+            token = request.headers.get("X-Jarvis-Security-Token") or request.headers.get("X-JARVIS-TOKEN")
+            expected_token = (
+                os.environ.get("JARVIS_SECURITY_TOKEN")
+                or os.environ.get("JARVIS_API_TOKEN")
+                or ""
+            ).strip()
+            if not expected_token or not token or token != expected_token:
                 logger.warning(f"[SECURITY ALERT] Unauthorized API attempt on {request.path}")
                 return jsonify({
                     "status": "error", 

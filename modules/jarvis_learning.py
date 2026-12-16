@@ -46,11 +46,13 @@ class CuriosityEngine:
         try:
             import os
             from groq import Groq
-            import jarvis
-            
+            from jarvis_core.event_bus import get_service_registry
+
             memories = ""
             try:
-                memories = jarvis.get_recent_memories(limit=20)
+                mem_fn = get_service_registry().get("get_recent_memories")
+                if callable(mem_fn):
+                    memories = mem_fn(limit=20)
             except Exception as e:
                 logger.warning(f"[Curiosity] Failed to get memories: {e}")
                 
@@ -137,10 +139,12 @@ class WebResearcher:
         except Exception as e:
             logger.error(f"[Research] Error during web research: {e}")
             try:
-                import jarvis
-                if hasattr(jarvis, "perform_live_web_search_operation"):
-                    return jarvis.perform_live_web_search_operation(topic)
-            except:
+                from jarvis_core.event_bus import get_service_registry
+
+                search_fn = get_service_registry().get("perform_live_web_search_operation")
+                if callable(search_fn):
+                    return search_fn(topic)
+            except Exception:
                 pass
             return ""
 
@@ -153,9 +157,12 @@ class KnowledgeSynthesizer:
             return False
 
         try:
-            import jarvis
             import json
             from groq import Groq
+            from jarvis_core.event_bus import get_service_registry
+
+            _base_dir = get_service_registry().get("BASE_DIR") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            _kb_dir = get_service_registry().get("KNOWLEDGE_BASE_DIR") or os.path.join(_base_dir, "knowledge_base")
             
             summary_th = "ข้อมูลที่รวบรวมได้ (ดิบ): " + raw_data[:500]
             short_name = "learned_knowledge"
@@ -194,7 +201,7 @@ class KnowledgeSynthesizer:
             except Exception as llm_e:
                 logger.error(f"[Synthesis] LLM Error: {llm_e}")
 
-            kb_dir = jarvis.KNOWLEDGE_BASE_DIR
+            kb_dir = _kb_dir
             timestamp = datetime.now().strftime("%Y%m%d")
             filename = f"{short_name}_{timestamp}.md"
             filepath = os.path.join(kb_dir, filename)
@@ -229,7 +236,7 @@ class KnowledgeSynthesizer:
                 logger.warning(f"[Synthesis] Vector Store ingestion deferred: {vdb_err}")
             
             if briefing:
-                briefing_path = os.path.join(jarvis.BASE_DIR, "data", "morning_briefings.txt") if os.path.exists(os.path.join(jarvis.BASE_DIR, "data", "morning_briefings.txt")) else os.path.join(jarvis.BASE_DIR, "morning_briefings.txt")
+                briefing_path = os.path.join(_base_dir, "data", "morning_briefings.txt") if os.path.exists(os.path.join(_base_dir, "data", "morning_briefings.txt")) else os.path.join(_base_dir, "morning_briefings.txt")
                 with open(briefing_path, "a", encoding="utf-8") as bf:
                     bf.write(f"[{datetime.now().strftime('%Y-%m-%d')}] {briefing}\n")
                 logger.info("[Synthesis] Morning Briefing queued.")

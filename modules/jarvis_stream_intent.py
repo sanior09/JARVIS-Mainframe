@@ -54,11 +54,18 @@ class StreamIntentAnalyzer:
                 
                 threading.Thread(target=_run_speculative, daemon=True).start()
                 
-                # Zero-Latency TTS Feedback
+                # Decoupled TTS feedback via EventBus / ServiceRegistry (breaks Circular Cycle #5)
                 try:
-                    from modules.local_engine import TTSModule
-                    tts = TTSModule()
-                    tts.speak(reflex_action["content"])
+                    from jarvis_core.event_bus import get_event_bus, get_service_registry
+
+                    get_event_bus().publish(
+                        "voice.speak",
+                        {"text": reflex_action["content"]},
+                        source="jarvis_stream_intent",
+                    )
+                    tts_speak = get_service_registry().get("tts_speak")
+                    if callable(tts_speak):
+                        tts_speak(reflex_action["content"])
                 except Exception as e:
                     logger.debug(f"Could not speak speculative response: {e}")
 

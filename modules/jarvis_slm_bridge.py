@@ -12,6 +12,7 @@ import atexit
 import json
 import logging
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -51,6 +52,11 @@ class JarvisCoreBridge:
         self._init_error: Optional[str] = None
         self._load_lock = threading.Lock()
         self._rpc_lock = threading.Lock()
+        self._rpc_queue_lock = threading.Lock()
+        self._rpc_queued = 0
+        self._rpc_max_queue = 16
+        self._rpc_timeout_sec = float(os.getenv("JARVISCORE_RPC_TIMEOUT_SEC", "20.0"))
+        self._loaded_checkpoint_name: Optional[str] = None
         self._worker_proc: Optional[subprocess.Popen] = None
         self._forged_personas: List[str] = []
         atexit.register(self.shutdown)
@@ -90,24 +96,94 @@ class JarvisCoreBridge:
         )
         return True
 
-    def _call_worker_rpc(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        """Thread-safe JSON-Lines IPC call to the persistent JarvisCore worker."""
-        with self._rpc_lock:
-            if not self._ensure_worker_started() or self._worker_proc is None:
-                return {"ok": False, "error": "JarvisCore RPC worker unavailable"}
+    @staticmethod
+    def _readline_with_timeout(stream: Any, timeout_sec: float) -> str:
+        """Read a single line from worker stdout with a hard timeout (prevents Swarm deadlock)."""
+        result_q: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=1)
+
+        def _reader() -> None:
             try:
-                assert self._worker_proc.stdin is not None
-                assert self._worker_proc.stdout is not None
-                self._worker_proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                self._worker_proc.stdin.flush()
-                line = self._worker_proc.stdout.readline()
-                if not line:
-                    raise EOFError("JarvisCore RPC worker closed stdout unexpectedly")
-                return json.loads(line)
-            except Exception as e:
-                logger.warning(f"[JARVIS-CORE RPC] Worker error ({e}), resetting process...")
-                self.shutdown()
-                return {"ok": False, "error": str(e)}
+                result_q.put(("ok", stream.readline()))
+            except Exception as exc:
+                result_q.put(("err", exc))
+
+        t = threading.Thread(target=_reader, daemon=True, name="JarvisCoreRPCReader")
+        t.start()
+        try:
+            kind, val = result_q.get(timeout=max(0.5, float(timeout_sec)))
+        except queue.Empty:
+            raise TimeoutError(f"JarvisCore RPC worker timed out after {timeout_sec:.1f}s")
+        if kind == "err":
+            raise val
+        return str(val)
+
+    @staticmethod
+    def _safe_torch_load(ckpt_path: Path, device: str) -> Any:
+        """
+        Safely load a PyTorch checkpoint strictly verified inside JARVIS_CORE_DIR.
+        Attempts weights_only=True first, falling back only for trusted internal legacy checkpoints.
+        """
+        import torch
+
+        real_ckpt = os.path.realpath(str(ckpt_path))
+        real_root = os.path.realpath(str(JARVIS_CORE_DIR))
+        if os.path.commonpath([real_ckpt, real_root]) != real_root:
+            raise PermissionError(f"Refusing to load checkpoint outside JarvisCore root: {ckpt_path}")
+        try:
+            return torch.load(real_ckpt, map_location=device, weights_only=True)
+        except Exception:
+            return torch.load(real_ckpt, map_location=device, weights_only=False)
+
+    def _call_worker_rpc(self, payload: Dict[str, Any], timeout_sec: Optional[float] = None) -> Dict[str, Any]:
+        """Thread-safe bounded-queue JSON-Lines IPC call with timeout protection."""
+        with self._rpc_queue_lock:
+            if self._rpc_queued >= self._rpc_max_queue:
+                return {
+                    "ok": False,
+                    "error": f"JarvisCore RPC queue overloaded ({self._rpc_queued}/{self._rpc_max_queue})",
+                }
+            self._rpc_queued += 1
+
+        effective_timeout = timeout_sec if timeout_sec is not None else self._rpc_timeout_sec
+        try:
+            with self._rpc_lock:
+                if not self._ensure_worker_started() or self._worker_proc is None:
+                    return {"ok": False, "error": "JarvisCore RPC worker unavailable"}
+                try:
+                    assert self._worker_proc.stdin is not None
+                    assert self._worker_proc.stdout is not None
+                    self._worker_proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                    self._worker_proc.stdin.flush()
+                    line = self._readline_with_timeout(self._worker_proc.stdout, effective_timeout)
+                    if not line:
+                        raise EOFError("JarvisCore RPC worker closed stdout unexpectedly")
+                    return json.loads(line)
+                except Exception as e:
+                    logger.warning(f"[JARVIS-CORE RPC] Worker error ({e}), resetting process...")
+                    self.shutdown()
+                    return {"ok": False, "error": str(e)}
+        finally:
+            with self._rpc_queue_lock:
+                self._rpc_queued = max(0, self._rpc_queued - 1)
+
+    def is_ready(self) -> bool:
+        return bool(self.is_loaded)
+
+    def get_bridge_status(self) -> Dict[str, Any]:
+        return {
+            "is_loaded": self.is_loaded,
+            "mode": self.mode,
+            "device": self.device,
+            "jarviscore_dir": str(JARVIS_CORE_DIR),
+            "jarviscore_exists": JARVIS_CORE_DIR.exists(),
+            "loaded_checkpoint": self._loaded_checkpoint_name,
+            "forged_personas": self.list_forged_personas(),
+            "rpc_queued": self._rpc_queued,
+            "rpc_max_queue": self._rpc_max_queue,
+            "rpc_timeout_sec": self._rpc_timeout_sec,
+            "worker_alive": bool(self._worker_proc is not None and self._worker_proc.poll() is None),
+            "init_error": self._init_error,
+        }
 
     def shutdown(self) -> None:
         """Gracefully terminates the isolated JarvisCore RPC worker process."""
@@ -189,7 +265,8 @@ class JarvisCoreBridge:
                     target_ckpt = CHECKPOINT_PATH
 
                 logger.info(f"[JARVIS-CORE BRIDGE] Loading {target_ckpt.name} onto {self.device}...")
-                checkpoint = torch.load(str(target_ckpt), map_location=self.device, weights_only=False)
+                checkpoint = self._safe_torch_load(target_ckpt, self.device)
+                self._loaded_checkpoint_name = target_ckpt.name
                 config = checkpoint.get("config", {})
                 chars: list[str] = checkpoint.get("chars", [])
 
@@ -261,14 +338,18 @@ class JarvisCoreBridge:
                 "temperature": temperature,
             })
 
-        # Fallback to legacy in-process reflex
+        # Fallback to legacy in-process reflex — honestly report shared checkpoint usage
         txt = self.generate_reflex(prompt, max_new_tokens=max_new_tokens, temperature=temperature)
+        actual_ckpt = self._loaded_checkpoint_name or "jarvis_ckpt.pt"
+        requested_ckpt = f"{persona.lower()}_ckpt.pt"
         return {
             "ok": bool(txt),
             "persona": persona,
             "content": txt or "",
             "thought": "",
             "engine": "jarviscore_in_process",
+            "actual_checkpoint": actual_ckpt,
+            "uses_shared_checkpoint": actual_ckpt.lower() != requested_ckpt,
         }
 
     def generate_reflex(self, prompt: str, max_new_tokens: int = 50, temperature: float = 0.8) -> Optional[str]:

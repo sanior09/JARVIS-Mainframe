@@ -94,9 +94,12 @@ def trigger_pc_lockdown():
 
 def release_pc_lockdown(pin: str = None):
     global LOCKDOWN_PROCESS
-    configured_pin = os.getenv("LOCKDOWN_PIN", "140952").strip()
-    if pin is not None and str(pin).strip() != str(configured_pin):
-        logger.warning(f"[LOCKDOWN] Unlock attempt with invalid PIN: {pin}")
+    configured_pin = os.getenv("LOCKDOWN_PIN", "").strip()
+    if not configured_pin:
+        logger.warning("[LOCKDOWN] Remote unlock rejected: LOCKDOWN_PIN is not configured in environment.")
+        return False, "❌ ยังไม่ได้ตั้งค่า LOCKDOWN_PIN ในไฟล์ .env จึงไม่อนุญาตให้ปลดล็อกระยะไกลครับ"
+    if not pin or str(pin).strip() != str(configured_pin):
+        logger.warning("[LOCKDOWN] Unlock attempt with invalid or missing PIN.")
         return False, "❌ รหัสความปลอดภัย (PIN) ไม่ถูกต้อง ไม่สามารถปลดล็อกได้"
 
     with LOCKDOWN_LOCK:
@@ -479,9 +482,13 @@ def api_call_turn():
             "is_hangup": True
         })
 
-    # 4. ประมวลผลคำสั่งผ่าน Core LLM
+    # 4. ประมวลผลคำสั่งผ่าน Core LLM via ServiceRegistry (breaks Circular Cycle #10 with jarvis.py)
     try:
-        from jarvis import handle_chat_logic
+        from jarvis_core.event_bus import get_service_registry
+
+        handle_chat_logic = get_service_registry().get("handle_chat_logic")
+        if not callable(handle_chat_logic):
+            raise RuntimeError("handle_chat_logic not registered in ServiceRegistry")
         raw_res = handle_chat_logic({"message": text_input})
         if hasattr(raw_res, "get_json"):
             res_data = raw_res.get_json() or {}
@@ -582,7 +589,11 @@ def mobile_converse():
         
         prompt = text_input or "เจ้านายส่งรูปภาพนี้มาจากสมาร์ตโฟน ช่วยตรวจสอบและวิเคราะห์รายละเอียดของภาพนี้ให้เจ้านายอย่างละเอียดครับ"
         try:
-            from jarvis import handle_chat_logic
+            from jarvis_core.event_bus import get_service_registry
+
+            handle_chat_logic = get_service_registry().get("handle_chat_logic")
+            if not callable(handle_chat_logic):
+                raise RuntimeError("handle_chat_logic not registered in ServiceRegistry")
             payload = {
                 "message": prompt,
                 "image": image_b64,
@@ -611,8 +622,12 @@ def mobile_converse():
             text_input = f"[รูปภาพ: {image_filename}] {prompt}"
 
     if doc_file:
-        doc_filename = f"mobile_doc_{uuid.uuid4().hex[:6]}_{doc_file.filename}"
-        doc_path = os.path.join(MOBILE_CACHE_DIR, doc_filename)
+        raw_doc_name = os.path.basename(doc_file.filename or "document.txt")
+        safe_doc_name = re.sub(r"[^a-zA-Z0-9ก-๙._\-]", "_", raw_doc_name).lstrip(".") or "document.txt"
+        doc_filename = f"mobile_doc_{uuid.uuid4().hex[:6]}_{safe_doc_name}"
+        doc_path = os.path.realpath(os.path.join(MOBILE_CACHE_DIR, doc_filename))
+        if os.path.commonpath([os.path.realpath(MOBILE_CACHE_DIR), doc_path]) != os.path.realpath(MOBILE_CACHE_DIR):
+            return jsonify({"status": "error", "message": "Invalid document filename."}), 400
         doc_file.save(doc_path)
         logger.info(f"Saved doc file: {doc_filename}")
         
@@ -641,8 +656,12 @@ def mobile_converse():
         return jsonify({"status": "error", "message": "No input provided."}), 400
         
     try:
-        from jarvis import handle_chat_logic
-        
+        from jarvis_core.event_bus import get_service_registry
+
+        handle_chat_logic = get_service_registry().get("handle_chat_logic")
+        if not callable(handle_chat_logic):
+            raise RuntimeError("handle_chat_logic not registered in ServiceRegistry")
+
         raw_res = handle_chat_logic({"message": text_input, "channel": "mobile"})
         if hasattr(raw_res, "get_json"):
             res_data = raw_res.get_json() or {}

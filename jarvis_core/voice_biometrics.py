@@ -17,18 +17,18 @@ class VoiceBiometricsEngine:
         
     def verify_voice_print(self, audio_data=None, user_identifier: str = "") -> bool:
         """
-        Simulates verifying the voice biometric print.
-        In a real scenario, this would use a neural network (e.g., Resemblyzer) 
-        to compare the speaker's embedding with the owner's embedding.
+        Checks explicit user_identifier whitelist when provided.
+        Note: Neural acoustic voiceprint verification is not yet active; does not fabricate match scores.
         """
-        # For simulation: check if user_identifier is in whitelist
         if user_identifier and user_identifier not in self.whitelisted_users:
-            logger.warning(f"[SECURITY ALERT] Unrecognized voice/identity detected: {user_identifier}")
+            logger.warning(f"[SECURITY ALERT] Unrecognized identity detected: {user_identifier}")
             return False
-            
-        # If no explicit identifier, we assume the Voice Protocol has authenticated it 
-        # (This can be tied into the actual STT pipeline later)
-        logger.info("[SECURITY] Voice Print Match: 99.8% - Identity Confirmed.")
+
+        if os.getenv("JARVIS_REQUIRE_VOICE_ID", "false").lower() in ("true", "1", "yes") and not user_identifier:
+            logger.warning("[SECURITY ALERT] Explicit identity required by JARVIS_REQUIRE_VOICE_ID, but none supplied.")
+            return False
+
+        logger.debug("[SECURITY] Voice biometric embedding not configured; relying on local session context.")
         return True
 
     def enforce_voice_lockdown(self, query: str, user_identifier: str = "") -> str:

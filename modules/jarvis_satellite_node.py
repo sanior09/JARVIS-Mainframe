@@ -37,7 +37,15 @@ logger = logging.getLogger("JarvisSatelliteNode")
 DEFAULT_NODE_NAME = platform.node() or "Target-PC"
 DEFAULT_HOST = os.getenv("NODE_HOST", "127.0.0.1")
 DEFAULT_PORT = int(os.getenv("NODE_PORT", "5055"))
-AUTH_TOKEN = os.getenv("JARVIS_NODE_TOKEN", "jarvis_secret_link_2026")
+AUTH_TOKEN = os.getenv("JARVIS_NODE_TOKEN", "").strip()
+ALLOWED_NODE_APPS = {
+    a.strip().lower()
+    for a in os.getenv(
+        "JARVIS_NODE_ALLOWED_APPS",
+        "notepad.exe,calc.exe,explorer.exe,chrome.exe,msedge.exe,code.exe",
+    ).split(",")
+    if a.strip()
+}
 
 
 class SatelliteNodeController:
@@ -50,7 +58,7 @@ class SatelliteNodeController:
     def _init_pyautogui(self):
         try:
             import pyautogui
-            pyautogui.FAILSAFE = False
+            pyautogui.FAILSAFE = True
             self.screen_width, self.screen_height = pyautogui.size()
             self.gui_available = True
         except Exception as e:
@@ -101,16 +109,34 @@ class SatelliteNodeController:
             return None
 
     def execute_os_command(self, cmd: str) -> Dict[str, Any]:
-        """Executes a system shell command or launches an app."""
+        """Launches an explicitly allowlisted executable without shell interpolation (Least Privilege)."""
+        import shlex
+        if not cmd or not isinstance(cmd, str):
+            return {"success": False, "error": "Empty command"}
         try:
-            p = subprocess.Popen(  # nosec B602
-                cmd,
-                shell=True,
+            parts = shlex.split(cmd, posix=(os.name != "nt"))
+            if not parts:
+                return {"success": False, "error": "Empty command"}
+            exe_base = os.path.basename(parts[0].strip('"').strip("'")).lower()
+            if not exe_base.endswith(".exe") and os.name == "nt" and "." not in exe_base:
+                exe_check = f"{exe_base}.exe"
+            else:
+                exe_check = exe_base
+            if exe_check not in ALLOWED_NODE_APPS and exe_base not in ALLOWED_NODE_APPS:
+                logger.warning(f"[SATELLITE SECURITY] Blocked non-allowlisted command: '{exe_base}'")
+                return {
+                    "success": False,
+                    "error": f"Executable '{exe_base}' is not in JARVIS_NODE_ALLOWED_APPS allowlist.",
+                }
+            clean_args = [p.strip('"').strip("'") for p in parts]
+            p = subprocess.Popen(
+                clean_args,
+                shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                text=True
+                text=True,
             )
-            return {"success": True, "pid": p.pid, "command": cmd}
+            return {"success": True, "pid": p.pid, "command": clean_args[0]}
         except Exception as e:
             return {"success": False, "error": str(e)}
 
@@ -180,7 +206,7 @@ class SatelliteNodeController:
         """Locks the Windows workstation immediately."""
         try:
             if sys.platform == "win32":
-                subprocess.run("rundll32.exe user32.dll,LockWorkStation", shell=True)
+                subprocess.run(["rundll32.exe", "user32.dll,LockWorkStation"], shell=False, check=False)
                 return {"success": True, "message": "Workstation locked"}
             return {"success": False, "error": "Not a Windows machine"}
         except Exception as e:
@@ -193,20 +219,30 @@ controller = SatelliteNodeController()
 class SatelliteHTTPHandler(BaseHTTPRequestHandler):
     """HTTP API handling incoming commands from J.A.R.V.I.S. Mainframe."""
 
+    def _is_authorized(self) -> bool:
+        client_token = self.headers.get("X-Jarvis-Token", "").strip()
+        return bool(AUTH_TOKEN and client_token and client_token == AUTH_TOKEN)
+
     def _send_json(self, data: Dict[str, Any], status: int = 200):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
     def do_GET(self):
-        # Health check & Telemetry
-        if self.path in ("/", "/status", "/api/telemetry"):
+        # Minimal liveness check
+        if self.path in ("/", "/status"):
+            self._send_json({"status": "online", "node_name": controller.node_name})
+            return
+
+        if not self._is_authorized():
+            self._send_json({"status": "forbidden", "message": "Invalid or unconfigured JARVIS_NODE_TOKEN"}, 403)
+            return
+
+        if self.path == "/api/telemetry":
             telemetry = controller.get_telemetry()
             self._send_json({"status": "online", "data": telemetry})
         elif self.path == "/api/screen":
-            # Quick screen grab via GET
             b64_img = controller.capture_screen()
             if b64_img:
                 self._send_json({"status": "success", "image_b64": b64_img})
@@ -216,10 +252,9 @@ class SatelliteHTTPHandler(BaseHTTPRequestHandler):
             self._send_json({"status": "error", "message": "Not Found"}, 404)
 
     def do_POST(self):
-        # Verify Token header if configured
-        client_token = self.headers.get("X-Jarvis-Token", "")
-        if AUTH_TOKEN and client_token != AUTH_TOKEN:
-            self._send_json({"status": "forbidden", "message": "Invalid auth token"}, 403)
+        # Require explicitly configured JARVIS_NODE_TOKEN (Fail-Closed)
+        if not self._is_authorized():
+            self._send_json({"status": "forbidden", "message": "Invalid or unconfigured JARVIS_NODE_TOKEN"}, 403)
             return
 
         content_length = int(self.headers.get("Content-Length", 0))

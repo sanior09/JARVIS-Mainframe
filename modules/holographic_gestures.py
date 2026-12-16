@@ -171,7 +171,13 @@ class HolographicGestureManager:
         else:
             try:
                 
-                _model_path = os.path.join(os.path.dirname(__file__), "models", "hand_landmarker.task")
+                _module_dir = os.path.dirname(os.path.abspath(__file__))
+                _root_dir = os.path.dirname(_module_dir)
+                _candidate_paths = [
+                    os.path.join(_root_dir, "models", "hand_landmarker.task"),
+                    os.path.join(_module_dir, "models", "hand_landmarker.task"),
+                ]
+                _model_path = next((p for p in _candidate_paths if os.path.isfile(p)), _candidate_paths[0])
                 base_options = mp_python.BaseOptions(
                     model_asset_path=_model_path,
                     delegate=mp_python.BaseOptions.Delegate.CPU

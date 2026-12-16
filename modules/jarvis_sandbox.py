@@ -1,46 +1,54 @@
-import builtins
-import copy
+import ast
 import logging
 
 logger = logging.getLogger("JarvisSandbox")
 
+RESTRICTED_IMPORTS = {
+    "subprocess", "ctypes", "pickle", "marshal", "pty", "winreg", "builtins", "importlib",
+}
+RESTRICTED_CALL_NAMES = {
+    "eval", "exec", "compile", "__import__", "breakpoint",
+}
+RESTRICTED_ATTR_CALLS = {
+    "system", "popen", "remove", "unlink", "rmdir", "rmtree", "removedirs",
+}
+
+
 def run_sandbox_test(code_string: str) -> bool:
     """
-    กักกันโค้ด (Sandbox) สำหรับทดสอบรัน Python script 
-    ก่อนที่จะนำไปติดตั้งในสมองหลัก ป้องกันการใช้คำสั่งอันตราย (os, subprocess, open)
+    ตรวจสอบความปลอดภัยและไวยากรณ์ของโค้ด Python ด้วย AST Static Analysis & Bytecode Compile
+    โดยไม่รัน exec() ในโปรเซสหลักของ Mainframe เพื่อป้องกัน Side-effect และการเข้าถึงข้อมูลลับ
     """
+    if not code_string or not isinstance(code_string, str):
+        return False
+
     try:
-        # 1. คัดลอก builtins พื้นฐาน
-        safe_builtins = copy.copy(builtins.__dict__)
-        
-        # 2. ถอดคำสั่งสุดอันตรายออก (เช่น ลบไฟล์ หรือสั่ง command line)
-        for block_func in ['eval', 'exec', 'compile']:
-            safe_builtins.pop(block_func, None)
-            
-        # 3. สร้าง Import Interceptor
-        original_import = builtins.__import__
-        def safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-            # อนุญาตให้ใช้ os, subprocess ได้ตามคำสั่งเจ้านาย (ปลดล็อกขีดจำกัด)
-            if name in []: 
-                raise ImportError(f"[SANDBOX BLOCKED] Module '{name}' is restricted for safety.")
-            return original_import(name, globals, locals, fromlist, level)
-            
-        safe_builtins['__import__'] = safe_import
-        
-        # 4. ทดลองรันแบบ Dry-run (Compiling) เพื่อเช็ค Syntax
-        compile(code_string, '<string>', 'exec')
-        
-        # 5. ถ้าระบบต้องการรันจริงๆ จะใช้ restricted_globals
-        restricted_globals = {'__builtins__': safe_builtins}
-        
-        # รันแค่โหมดวิเคราะห์ (ไม่ต้องรันฟังก์ชัน เพราะเราไม่รู้ arguments)
-        # ถ้ารัน exec ผ่าน แปลว่าไม่มี Syntax error
-        exec(code_string, restricted_globals)  # nosec B102
+        tree = ast.parse(code_string, filename="<sandbox>")
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    root_mod = alias.name.split(".")[0]
+                    if root_mod in RESTRICTED_IMPORTS:
+                        raise ImportError(f"[SANDBOX BLOCKED] Module '{root_mod}' is restricted for safety.")
+            elif isinstance(node, ast.ImportFrom):
+                root_mod = (node.module or "").split(".")[0]
+                if root_mod in RESTRICTED_IMPORTS:
+                    raise ImportError(f"[SANDBOX BLOCKED] Module '{root_mod}' is restricted for safety.")
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in RESTRICTED_CALL_NAMES:
+                    raise PermissionError(f"[SANDBOX BLOCKED] Call '{node.func.id}' is restricted.")
+                elif isinstance(node.func, ast.Attribute) and node.func.attr in RESTRICTED_ATTR_CALLS:
+                    raise PermissionError(f"[SANDBOX BLOCKED] Method '.{node.func.attr}()' is restricted.")
+            elif isinstance(node, ast.Attribute) and node.attr in ("__subclasses__", "__bases__", "__globals__", "__builtins__"):
+                raise PermissionError(f"[SANDBOX BLOCKED] Dunder attribute '{node.attr}' is restricted.")
+
+        compile(tree, "<sandbox>", "exec")
         return True
-        
-    except ImportError as e:
-        logger.warning(f"Sandbox Rejection (Dangerous Import): {e}")
+
+    except (ImportError, PermissionError) as e:
+        logger.warning(f"Sandbox Rejection (Security Violation): {e}")
         return False
     except Exception as e:
-        logger.error(f"Sandbox Rejection (Syntax/Runtime Error): {e}")
+        logger.error(f"Sandbox Rejection (Syntax/Compile Error): {e}")
         return False

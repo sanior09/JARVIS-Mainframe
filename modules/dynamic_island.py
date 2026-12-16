@@ -2758,29 +2758,6 @@ class DynamicIsland(QWidget):
         self.label.set_text_marquee(f"🎨 Skin: {skin_name}", force_marquee=False)
         QTimer.singleShot(2500, lambda: self.label.set_text_marquee("J.A.R.V.I.S.", force_marquee=False))
 
-    def contextMenuEvent(self, event):  # type: ignore
-        """Right-click context menu to change skins, hide, or exit Dynamic Island"""
-        menu = QMenu(self)
-        menu.setStyleSheet("""
-            QMenu {
-                background-color: rgba(15, 23, 42, 0.95);
-                color: #E2E8F0;
-                border: 1px solid rgba(0, 191, 255, 0.5);
-                border-radius: 8px;
-                padding: 6px;
-                font-family: 'Segoe UI', Tahoma, sans-serif;
-                font-size: 12px;
-            }
-            QMenu::item {
-                padding: 6px 20px;
-                border-radius: 4px;
-            }
-            QMenu::item:selected {
-                background-color: rgba(0, 191, 255, 0.25);
-                color: #38BDF8;
-            }
-        """)
-
     def _show_visual_skin_picker(self, pos=None):
         """Display floating visual mascot picker shelf directly under the mascot"""
         menu = QMenu(self)
@@ -2953,6 +2930,16 @@ class DynamicIsland(QWidget):
         if time.time() - getattr(self, '_last_heartbeat', time.time()) > 30.0:
             if self.label.text() != "DISCONNECTED":
                 self.update_status("DISCONNECTED", "Core process unresponsive")
+
+
+try:
+    from jarvis_core.event_bus import get_service_registry as _get_island_svc_reg
+
+    _island_reg = _get_island_svc_reg()
+    _island_reg.register("send_agent_event", send_agent_event)
+    _island_reg.register("send_usage_gauge", send_usage_gauge)
+except Exception:
+    pass
 
 
 if __name__ == "__main__":

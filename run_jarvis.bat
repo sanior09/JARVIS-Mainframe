@@ -79,11 +79,11 @@ python scripts\boot_fx.py --bar "Auditing Core Libraries & AI Subsystems" 0.60
 python scripts\boot_fx.py --status "Neural Dependencies: %PKG_OK%/%PKG_TOTAL% Packages" "SYNCED"
 echo.
 
-python scripts\boot_fx.py --type "  [ PURGING TEMPORARY CACHE ]" cyan 0.012
-del /q *.log >nul 2>&1
-if exist "logs\" del /q "logs\*.log" >nul 2>&1
-python scripts\boot_fx.py --bar "Defragmenting Memory & Cache Buffers" 0.50
-python scripts\boot_fx.py --status "System Cache & Execution Logs" "OPTIMIZED"
+python scripts\boot_fx.py --type "  [ VERIFYING LOG DIRECTORY & TEMPORARY BUFFERS ]" cyan 0.012
+if not exist "logs\" mkdir "logs" >nul 2>&1
+del /q temp_*.log >nul 2>&1
+python scripts\boot_fx.py --bar "Checking Log Retention & Cache Buffers" 0.50
+python scripts\boot_fx.py --status "System Cache & Execution Logs (Preserved)" "READY"
 echo.
 
 :: ตรวจสอบว่าไฟล์ jarvis.py มีอยู่จริงหรือไม่ในไดเรกทอรีปัจจุบัน
@@ -134,14 +134,9 @@ exit /b
 set /a PKG_TOTAL+=1
 python -m pip show %1 >nul 2>&1
 if errorlevel 1 (
-    echo %CYAN%  [!] Synthesizing missing neural component: %1...%RESET%
-    python -m pip install %1 >nul 2>&1
-    if errorlevel 1 (
-        echo %RED%  [ERROR] Component synthesis failed: %1.%RESET%
-        set "PKG_FAIL=1"
-        exit /b 1
-    )
-    echo %GREEN%  [*] Neural component integrated: %1.%RESET%
+    echo %RED%  [WARNING] Missing Python dependency: %1 ^(run: pip install -r requirements.txt^)%RESET%
+    set "PKG_FAIL=1"
+    exit /b 1
 )
 set /a PKG_OK+=1
 exit /b 0

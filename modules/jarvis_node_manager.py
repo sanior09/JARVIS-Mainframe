@@ -44,17 +44,8 @@ class JarvisNodeManager:
                 logger.error(f"Failed to load nodes config: {e}")
                 self.nodes = {}
         else:
-            # Default placeholder config
-            self.nodes = {
-                "gaming_pc": {
-                    "name": "Gaming PC (ห้องนอน)",
-                    "host": "192.168.1.150",
-                    "port": 5055,
-                    "token": "jarvis_secret_link_2026",
-                    "status": "unverified"
-                }
-            }
-            self.save_nodes()
+            # Default empty registry (nodes must be registered explicitly with valid JARVIS_NODE_TOKEN)
+            self.nodes = {}
 
     def save_nodes(self):
         """Persists registered nodes list."""
@@ -67,11 +58,14 @@ class JarvisNodeManager:
 
     def register_node(self, node_id: str, name: str, host: str, port: int = 5055, token: str = ""):
         """Registers a new satellite PC node."""
+        resolved_token = (token or os.getenv("JARVIS_NODE_TOKEN", "")).strip()
+        if not resolved_token:
+            raise ValueError("Node registration requires an explicit token or JARVIS_NODE_TOKEN environment variable.")
         self.nodes[node_id] = {
             "name": name,
             "host": host,
             "port": port,
-            "token": token or "jarvis_secret_link_2026",
+            "token": resolved_token,
             "status": "active"
         }
         self.save_nodes()
