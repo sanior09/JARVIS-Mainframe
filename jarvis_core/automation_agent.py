@@ -652,16 +652,39 @@ class WindowsAutomationAgent:
     # ==========================================
     # 5. Autonomous Multi-Step Goal Planner
     # ==========================================
+    @staticmethod
+    def is_heavy_screen_control_goal(goal: str) -> bool:
+        """
+        Returns True ONLY for long/multi-step visual screen control jobs
+        (e.g. creating Word/Excel files, explicit mouse/GUI takeover, editing,
+        social posting). Simple app launches, process checks, and tab/window
+        hotkeys return False so the Screen Overlay stays quiet.
+        """
+        g = (goal or "").strip().lower()
+        if not g:
+            return False
+        heavy_keywords = (
+            "คุมเมาส์", "ขยับเมาส์", "คลิกเมาส์", "ลากเมาส์", "เลื่อนเมาส์",
+            "คุมจอ", "ควบคุมจอ", "ควบคุมหน้าจอ", "visual control",
+            "word", "excel", "powerpoint", "docs", "sheet", "เอกสาร",
+            "ทำไฟล์", "สร้างไฟล์", "พิมพ์รายงาน", "พิมพ์เอกสาร",
+            "capcut", "ตัดต่อ", "photoshop", "fl studio", "blender",
+            "ลงสตอรี่", "โพสต์", "instagram", "ส่งข้อความ", "ส่งแชท",
+        )
+        return any(kw in g for kw in heavy_keywords)
+
     def execute_goal(self, goal: str, max_steps: int = 8) -> Dict[str, Any]:
         """
         Decomposes high-level user goal and executes closed-loop autonomous steps.
+        Only activates the Screen Overlay for heavy/long visual screen control tasks.
         """
-        # Activate glowing blue border overlay
-        try:
-            from jarvis_screen_takeover import start_screen_takeover, stop_screen_takeover
-            start_screen_takeover(f"JARVIS Agent: {goal}")
-        except Exception as e:
-            logger.debug(f"[TAKEOVER] Overlay start error: {e}")
+        use_overlay = self.is_heavy_screen_control_goal(goal)
+        if use_overlay:
+            try:
+                from jarvis_screen_takeover import start_screen_takeover
+                start_screen_takeover(f"JARVIS Agent: {goal}")
+            except Exception as e:
+                logger.debug(f"[TAKEOVER] Overlay start error: {e}")
 
         self._notify_status("Starting Autonomous Goal", goal)
         clean_goal = goal.lower().strip()
@@ -787,6 +810,89 @@ class WindowsAutomationAgent:
                     "message": "ย่อหน้าต่างทั้งหมดและแสดงเดสก์ท็อปให้แล้วครับ",
                 }
 
+            elif any(k in clean_goal for k in ["เปิดแท็บที่ปิดไป", "คืนแท็บ", "reopen tab"]):
+                res = self.hotkey("ctrl", "shift", "t")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "เปิดแท็บที่ปิดไปล่าสุดคืนมาให้แล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif any(k in clean_goal for k in ["เปิดแท็บใหม่", "แท็บใหม่", "new tab"]):
+                res = self.hotkey("ctrl", "t")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "เปิดแท็บใหม่ให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif (
+                any(k in clean_goal for k in ["ปิดแท็บ", "ปิด tab", "close tab"])
+                and "เปิดแท็บ" not in clean_goal
+            ):
+                res = self.hotkey("ctrl", "w")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "ปิดแท็บปัจจุบันให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif any(k in clean_goal for k in ["รีเฟรช", "โหลดหน้าใหม่", "refresh", "reload"]):
+                res = self.hotkey("ctrl", "r")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "รีเฟรชหน้าปัจจุบันให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif any(k in clean_goal for k in ["แท็บก่อนหน้า", "ย้อนแท็บ", "previous tab", "prev tab"]):
+                res = self.hotkey("ctrl", "shift", "tab")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "สลับไปแท็บก่อนหน้าให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif any(k in clean_goal for k in ["สลับแท็บ", "แท็บถัดไป", "next tab", "switch tab"]):
+                res = self.hotkey("ctrl", "tab")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "สลับไปแท็บถัดไปให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif any(k in clean_goal for k in ["ปิดหน้าต่าง", "close window"]):
+                res = self.hotkey("alt", "f4")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "ปิดหน้าต่างปัจจุบันให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
+            elif any(k in clean_goal for k in ["ย้อนกลับ", "หน้าก่อนหน้า", "go back"]):
+                res = self.hotkey("alt", "left")
+                steps_taken.append(res)
+                return {
+                    "status": "success" if res.success else "error",
+                    "goal": goal,
+                    "steps": [s.__dict__ for s in steps_taken],
+                    "message": "ย้อนกลับไปหน้าก่อนหน้าให้เรียบร้อยแล้วครับท่าน" if res.success else res.message,
+                }
+
             else:
                 app_launched = False
                 for app_key in COMMON_APP_MAP:
@@ -832,13 +938,14 @@ class WindowsAutomationAgent:
                 "steps": [s.__dict__ for s in steps_taken],
             }
         finally:
-            try:
-                from jarvis_screen_takeover import stop_screen_takeover, is_screen_takeover_stopped
-                if not is_screen_takeover_stopped():
-                    time.sleep(2.5)
-                stop_screen_takeover()
-            except Exception:
-                pass
+            if use_overlay:
+                try:
+                    from jarvis_screen_takeover import stop_screen_takeover, is_screen_takeover_stopped
+                    if not is_screen_takeover_stopped():
+                        time.sleep(2.5)
+                    stop_screen_takeover()
+                except Exception:
+                    pass
 
 
 # Global Agent Singleton

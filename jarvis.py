@@ -2479,6 +2479,22 @@ def get_relevant_tools(user_text, all_tools):
         "โครม": ["control_computer_agent", "search_web", "browse_website"],
         "เปิดเว็บ": ["control_computer_agent", "browse_website", "search_web"],
         "เปิดหน้าเว็บ": ["control_computer_agent", "browse_website", "search_web"],
+        "ปิดแท็บ": ["control_computer_agent", "execute_computer_action"],
+        "เปิดแท็บใหม่": ["control_computer_agent", "execute_computer_action"],
+        "แท็บใหม่": ["control_computer_agent", "execute_computer_action"],
+        "สลับแท็บ": ["control_computer_agent", "execute_computer_action"],
+        "แท็บถัดไป": ["control_computer_agent", "execute_computer_action"],
+        "แท็บก่อนหน้า": ["control_computer_agent", "execute_computer_action"],
+        "คืนแท็บ": ["control_computer_agent", "execute_computer_action"],
+        "รีเฟรช": ["control_computer_agent", "execute_computer_action"],
+        "โหลดหน้าใหม่": ["control_computer_agent", "execute_computer_action"],
+        "ปิดหน้าต่าง": ["control_computer_agent", "execute_computer_action"],
+        "ย่อหน้าต่าง": ["control_computer_agent", "execute_computer_action"],
+        "ย้อนกลับ": ["control_computer_agent", "execute_computer_action"],
+        "close tab": ["control_computer_agent", "execute_computer_action"],
+        "new tab": ["control_computer_agent", "execute_computer_action"],
+        "switch tab": ["control_computer_agent", "execute_computer_action"],
+        "refresh": ["control_computer_agent", "execute_computer_action"],
     }
     
     essential_tools = {"execute_nachapol_protocol", "manage_mission_log", "generate_new_tool", "save_to_memory", "search_web"}
@@ -5298,13 +5314,7 @@ def search_local_files(query):
     return results
 
 def launch_app(app_name):
-    """สั่งเปิดโปรแกรมในเครื่อง"""
-    try:
-        from modules.jarvis_screen_takeover import flash_screen_takeover
-        flash_screen_takeover(f"⚡ สั่งการเปิด: {app_name}")
-    except Exception:
-        pass
-
+    """สั่งเปิดโปรแกรมในเครื่อง (ไม่เปิด Screen Overlay สำหรับงานเปิดแอปทั่วไป)"""
     app_lower = app_name.lower()
     global LAST_PROJECT_PATH
 
@@ -7812,27 +7822,21 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
 
     try:
         if name in registry:
-            # Only flash screen takeover HUD when controlling screen, automating mouse/keyboard, or capturing screen
+            # Only show Screen Overlay for heavy/long visual screen control tasks
+            # (never for simple app open/close, process listing, or tab/window hotkeys)
             SCREEN_TAKEOVER_TOOLS = {
                 "control_computer_agent",
                 "agentic_computer_control",
-                "execute_computer_action",
-                "gui_control",
-                "gui_mouse_click",
-                "gui_keyboard_type",
-                "gui_keyboard_press",
-                "gui_get_screen_info",
-                "get_screen_info",
-                "take_screenshot",
                 "manage_afk_keeper",
                 "control_social_media",
-                "manage_windows_processes",
             }
-            if name in SCREEN_TAKEOVER_TOOLS or any(k in name.lower() for k in ["screen", "takeover", "computer_agent", "gui_"]):
+            if name in SCREEN_TAKEOVER_TOOLS:
                 try:
-                    from modules.jarvis_screen_takeover import flash_screen_takeover
-                    tool_label = args.get("goal") or args.get("task") or args.get("action") or name
-                    flash_screen_takeover(f"⚡ J.A.R.V.I.S. Screen Control: {str(tool_label)[:35]}")
+                    from jarvis_core.automation_agent import WindowsAutomationAgent
+                    tool_label = str(args.get("goal") or args.get("task") or args.get("action") or name)
+                    if name in ("manage_afk_keeper", "control_social_media") or WindowsAutomationAgent.is_heavy_screen_control_goal(tool_label):
+                        from modules.jarvis_screen_takeover import flash_screen_takeover
+                        flash_screen_takeover(f"⚡ J.A.R.V.I.S. Screen Control: {tool_label[:35]}")
                 except Exception:
                     pass
             result = registry[name](args)
@@ -8550,11 +8554,6 @@ def chat_stream():
 
     steam_open_keywords = ["เปิด steam", "เปิดsteam", "เปิด สตีม", "เปิดสตีม", "เปิด สตรีม", "เปิดสตรีม", "เปิดคลัง steam", "เปิดคลังสตีม", "เปิดคลังเกม", "เปิด library"]
     if any(sk in user_message.lower() for sk in steam_open_keywords):
-        try:
-            from modules.jarvis_screen_takeover import flash_screen_takeover
-            flash_screen_takeover("⚡ สั่งการเปิด Steam")
-        except Exception:
-            pass
         is_library = any(k in user_message.lower() for k in ["คลัง", "library", "คลังเกม", "เกมในคลัง"])
         if is_library:
             try:
@@ -9335,11 +9334,6 @@ def handle_chat_logic(data: dict) -> "Response":
 
     steam_open_keywords = ["เปิด steam", "เปิดsteam", "เปิด สตีม", "เปิดสตีม", "เปิด สตรีม", "เปิดสตรีม", "เปิดคลัง steam", "เปิดคลังสตีม", "เปิดคลังเกม", "เปิด library"]
     if any(sk in user_message.lower() for sk in steam_open_keywords):
-        try:
-            from modules.jarvis_screen_takeover import flash_screen_takeover
-            flash_screen_takeover("⚡ สั่งการเปิด Steam")
-        except Exception:
-            pass
         is_library = any(k in user_message.lower() for k in ["คลัง", "library", "คลังเกม", "เกมในคลัง"])
         if is_library:
             try:
