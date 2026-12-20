@@ -320,6 +320,31 @@ def vision_fast_qa():
     return jsonify(res), status_code
 
 
+@subsystems_v2_bp.route("/system/anatomy", methods=["GET"])
+def system_anatomy_endpoint():
+    from jarvis_core.cognitive.system_anatomy import system_anatomy_engine
+    refresh = request.args.get("refresh", "0").lower() in ("1", "true", "yes")
+    manifest = system_anatomy_engine.scan_codebase_manifest(force_refresh=refresh)
+    return jsonify(
+        {
+            "ok": True,
+            "hardware": system_anatomy_engine.get_hardware_snapshot(),
+            "total_files": manifest["total_files"],
+            "total_lines": manifest["total_lines"],
+            "domains": manifest["domains"],
+        }
+    )
+
+
+@subsystems_v2_bp.route("/system/code_search", methods=["GET"])
+def system_code_search_endpoint():
+    from jarvis_core.cognitive.system_anatomy import system_anatomy_engine
+    q = str(request.args.get("q", "")).strip()
+    limit = min(20, max(1, int(request.args.get("limit", 8))))
+    hits = system_anatomy_engine.search_own_code(q, max_results=limit)
+    return jsonify({"ok": True, "query": q, "count": len(hits), "matches": hits})
+
+
 @subsystems_v2_bp.route("/computer/status", methods=["GET"])
 def computer_control_status():
     from jarvis_core.perception.realtime_control import get_action_guard
