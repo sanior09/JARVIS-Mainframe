@@ -3,6 +3,7 @@ import time
 import json
 import logging
 import subprocess
+from typing import Optional
 import pyautogui
 from dotenv import load_dotenv
 
@@ -28,6 +29,22 @@ class AgenticComputerController:
             
         self.screen_width, self.screen_height = pyautogui.size()
         self.max_steps = 10
+
+        # Real-time safety, interruption, and continuous stream vision
+        try:
+            from jarvis_core.perception.realtime_control import (
+                MouseTakeoverGuard,
+                get_action_guard,
+            )
+            from jarvis_core.perception.vision_pipeline import ContinuousStreamObserver
+            self.action_guard = get_action_guard()
+            self.mouse_guard = MouseTakeoverGuard()
+            self.stream_observer = ContinuousStreamObserver()
+        except Exception as e:
+            logging.warning(f"Failed to initialize realtime control guards: {e}")
+            self.action_guard = None
+            self.mouse_guard = None
+            self.stream_observer = None
 
     def get_screenshot(self):
         from PIL import ImageGrab
@@ -84,7 +101,93 @@ class AgenticComputerController:
             logging.warning(f"Failed to synthesize search analysis: {e}")
         return ""
 
-    def execute_goal(self, goal: str) -> str:
+    def _check_realtime_abort(self, overlay_stopped_fn=None) -> Optional[str]:
+        """Checks overlay stop, voice barge-in guard, and human mouse/ESC takeover."""
+        if overlay_stopped_fn is not None and overlay_stopped_fn():
+            return "ยกเลิกการควบคุมคอมพิวเตอร์ตามคำสั่งเจ้านายแล้วครับ"
+        if self.mouse_guard is not None and self.mouse_guard.check_takeover():
+            return "ตรวจพบเจ้านายขยับเมาส์หรือกด ESC — คืนการควบคุมหน้าจอให้ทันทีครับท่าน"
+        if self.action_guard is not None and self.action_guard.should_abort():
+            redir = self.action_guard.redirect_goal
+            if redir:
+                return f"__REDIRECT__:{redir}"
+            return f"หยุดการควบคุมกลางทางตามสัญญาณ Barge-in ({self.action_guard.abort_reason}) ครับท่าน"
+        return None
+
+    def _safe_sleep(self, seconds: float, overlay_stopped_fn=None) -> Optional[str]:
+        """Interruptible sleep that wakes immediately on barge-in or mouse takeover."""
+        if self.action_guard is not None:
+            interrupted = self.action_guard.interruptible_sleep(
+                seconds,
+                poll_interval=0.05,
+                extra_check=lambda: (
+                    (self.mouse_guard is not None and self.mouse_guard.check_takeover())
+                    or (overlay_stopped_fn is not None and overlay_stopped_fn())
+                ),
+            )
+            if interrupted:
+                return self._check_realtime_abort(overlay_stopped_fn)
+            return None
+        time.sleep(seconds)
+        return self._check_realtime_abort(overlay_stopped_fn)
+
+    def analyze_screen_stream(
+        self,
+        question: str = "วิเคราะห์สิ่งที่กำลังเกิดขึ้นบนหน้าจอหรือวิดีโอแบบต่อเนื่อง",
+        duration_sec: float = 2.0,
+        prefer_filmstrip: bool = True,
+    ) -> str:
+        """
+        Captures a chronological sequence of screen frames via ContinuousStreamObserver
+        and sends a single labeled filmstrip contact sheet by default (saving ~3-4x
+        image tokens while preserving chronological F1..Fn timestamps) to Gemini Vision.
+        Set prefer_filmstrip=False for multi-image full-frame inspection of tiny text.
+        """
+        if not self.stream_observer:
+            return "ระบบ ContinuousStreamObserver ยังไม่พร้อมใช้งานครับท่าน"
+        if not self.model:
+            return "ระบบวิเคราะห์สตรีมวิดีโอต้องการ GEMINI_API_KEY เพื่อประมวลผลภาพต่อเนื่องครับท่าน"
+
+        frames = self.stream_observer.capture_live_window(
+            duration_sec=duration_sec,
+            stop_check=(self.action_guard.should_abort if self.action_guard else None),
+        )
+        if not frames:
+            return "ไม่สามารถจับเฟรมภาพจากหน้าจอได้ในขณะนี้ครับท่าน"
+
+        prompt = self.stream_observer.build_multiframe_prompt(question, frames)
+        if prefer_filmstrip:
+            try:
+                strip = self.stream_observer.build_filmstrip_image(frames)
+                if strip is not None:
+                    response = self.model.generate_content([prompt, strip])
+                    answer_text = response.text.strip()
+                    try:
+                        from dynamic_island import send_answer_to_island
+                        send_answer_to_island(question[:120], answer_text[:1200])
+                    except Exception:
+                        pass
+                    return answer_text
+            except Exception as e:
+                logging.warning(f"Filmstrip stream analysis fallback to multi-frame: {e}")
+
+        try:
+            import io
+            import PIL.Image
+
+            images = [PIL.Image.open(io.BytesIO(f.frame_bytes)) for f in frames]
+            response = self.model.generate_content([prompt, *images])
+            answer_text = response.text.strip()
+            try:
+                from dynamic_island import send_answer_to_island
+                send_answer_to_island(question[:120], answer_text[:1200])
+            except Exception:
+                pass
+            return answer_text
+        except Exception as e:
+            return f"เกิดข้อผิดพลาดระหว่างวิเคราะห์สตรีมวิดีโอ: {e}"
+
+    def execute_goal(self, goal: str, confirmed: bool = False, _redirect_depth: int = 0) -> str:
         from jarvis_screen_takeover import (
             start_screen_takeover, update_screen_takeover,
             stop_screen_takeover, is_screen_takeover_stopped, notify_agent_click
@@ -95,6 +198,21 @@ class AgenticComputerController:
         import pyautogui
         pyautogui.FAILSAFE = False
 
+        # Confirmation Gate for destructive / external-messaging actions
+        try:
+            from jarvis_core.perception.realtime_control import DangerousActionGate
+            assessment = DangerousActionGate.assess(goal, confirmed=confirmed)
+            if assessment.requires_confirmation:
+                logging.warning(f"[CONFIRMATION GATE] Blocked '{goal}' ({assessment.risk_category})")
+                return assessment.prompt_th
+        except Exception as e:
+            logging.debug(f"Confirmation gate check skipped: {e}")
+
+        if self.action_guard is not None:
+            self.action_guard.begin_session(goal)
+        if self.mouse_guard is not None:
+            self.mouse_guard.arm()
+
         clean_goal = goal.lower().strip()
         logging.info(f"Starting Agentic Computer Control for Goal: {goal}")
 
@@ -102,8 +220,18 @@ class AgenticComputerController:
         start_screen_takeover(f"เริ่มต้นการควบคุมคอมพิวเตอร์: {goal[:35]}...")
 
         try:
-            if is_screen_takeover_stopped():
-                return "ยกเลิกการควบคุมคอมพิวเตอร์ตามคำสั่งเจ้านายแล้วครับ"
+            abort = self._check_realtime_abort(is_screen_takeover_stopped)
+            if abort:
+                if abort.startswith("__REDIRECT__:") and _redirect_depth < 2:
+                    new_goal = abort.split(":", 1)[1].strip()
+                    return self.execute_goal(new_goal, confirmed=confirmed, _redirect_depth=_redirect_depth + 1)
+                return abort
+
+            # Route continuous video/screen observation goals directly to stream observer
+            stream_keywords = ["ดูวิดีโอ", "ดูวีดีโอ", "ดูคลิป", "วิเคราะห์วิดีโอ", "วิเคราะห์วีดีโอ", "ดูจอต่อเนื่อง", "stream analysis"]
+            if any(kw in clean_goal for kw in stream_keywords):
+                update_screen_takeover("กำลังสังเกตการณ์หน้าจอ/วิดีโอแบบต่อเนื่อง...")
+                return self.analyze_screen_stream(question=goal, duration_sec=2.0)
 
             import re
 
@@ -367,21 +495,35 @@ class AgenticComputerController:
                 return f"รับทราบคำสั่ง '{goal}' ครับ (สำหรับงานที่ต้องคลิกวิเคราะห์ภาพหน้าจออัตโนมัติ ต้องการ GEMINI_API_KEY เพื่อเปิดใช้งานระบบ Vision เต็มรูปแบบครับ)"
 
             for step in range(self.max_steps):
-                if is_screen_takeover_stopped():
-                    logging.warning("[AGENTIC UI] Aborted by user via Stop button or ESC.")
-                    return "ยกเลิกการควบคุมคอมพิวเตอร์ตามคำสั่งเจ้านายแล้วครับ"
+                abort = self._check_realtime_abort(is_screen_takeover_stopped)
+                if abort:
+                    if abort.startswith("__REDIRECT__:") and _redirect_depth < 2:
+                        new_goal = abort.split(":", 1)[1].strip()
+                        logging.info(f"[AGENTIC UI] Redirecting mid-flight to: {new_goal}")
+                        return self.execute_goal(new_goal, confirmed=confirmed, _redirect_depth=_redirect_depth + 1)
+                    logging.warning(f"[AGENTIC UI] Aborted: {abort}")
+                    return abort
 
                 logging.info(f"--- Step {step + 1}/{self.max_steps} ---")
-                update_screen_takeover(f"ขั้นตอนที่ {step + 1}: กำลังถ่ายภาพหน้าจอ...")
+                update_screen_takeover(f"ขั้นตอนที่ {step + 1}: กำลังจับภาพหน้าจอแบบต่อเนื่อง...")
                 
                 screenshot_path = self.get_screenshot()
                 import PIL.Image
                 img = PIL.Image.open(screenshot_path)
+
+                # Push frame into ContinuousStreamObserver for temporal context
+                temporal_note = ""
+                if self.stream_observer is not None:
+                    with open(screenshot_path, "rb") as sf:
+                        self.stream_observer.push_frame(sf.read(), force_keep_static=True)
+                    win = self.stream_observer.get_temporal_window(max_frames=3)
+                    if len(win) > 1:
+                        temporal_note = f"\nNote: You are observing a live stream ({len(win)} recent steps captured). Avoid repeating clicks that produced no UI change."
                 
                 prompt = f"""
                 You are J.A.R.V.I.S., autonomously controlling a Windows computer.
                 Your ultimate goal is: {goal}
-                
+                {temporal_note}
                 Analyze the provided screenshot of the current screen.
                 Determine the single next action required to progress towards the goal.
                 If the goal is already achieved or cannot be achieved, return 'done'.
@@ -410,12 +552,16 @@ class AgenticComputerController:
                     reasoning = data.get("reasoning", "")
                     logging.info(f"LLM Reasoning: {reasoning}")
                     
-                    if is_screen_takeover_stopped():
-                        return "ยกเลิกการควบคุมคอมพิวเตอร์ตามคำสั่งเจ้านายแล้วครับ"
+                    abort = self._check_realtime_abort(is_screen_takeover_stopped)
+                    if abort:
+                        if abort.startswith("__REDIRECT__:") and _redirect_depth < 2:
+                            new_goal = abort.split(":", 1)[1].strip()
+                            return self.execute_goal(new_goal, confirmed=confirmed, _redirect_depth=_redirect_depth + 1)
+                        return abort
 
                     if action == "done":
                         update_screen_takeover(f"สำเร็จ: {reasoning}")
-                        time.sleep(1.0)
+                        self._safe_sleep(1.0, is_screen_takeover_stopped)
                         return f"สำเร็จแล้ว: {reasoning}"
                         
                     elif action == "click":
@@ -424,10 +570,16 @@ class AgenticComputerController:
                             rx, ry = self.normalize_to_pixels(box[0], box[1], box[2], box[3])
                             logging.info(f"Clicking at {rx}, {ry}")
                             update_screen_takeover(f"Clicking: {reasoning}")
-                            notify_agent_click()
-                            pyautogui.moveTo(rx, ry, duration=0.8)
-                            notify_agent_click()
-                            pyautogui.click()
+                            if self.mouse_guard is not None:
+                                self.mouse_guard.begin_ai_move()
+                            try:
+                                notify_agent_click()
+                                pyautogui.moveTo(rx, ry, duration=0.8)
+                                notify_agent_click()
+                                pyautogui.click()
+                            finally:
+                                if self.mouse_guard is not None:
+                                    self.mouse_guard.end_ai_move((rx, ry))
                         else:
                             logging.warning("No bounding box provided for click.")
                             
@@ -452,7 +604,12 @@ class AgenticComputerController:
                         update_screen_takeover("Scrolling down...")
                         pyautogui.scroll(-500)
                         
-                    time.sleep(1.5)
+                    abort = self._safe_sleep(1.5, is_screen_takeover_stopped)
+                    if abort:
+                        if abort.startswith("__REDIRECT__:") and _redirect_depth < 2:
+                            new_goal = abort.split(":", 1)[1].strip()
+                            return self.execute_goal(new_goal, confirmed=confirmed, _redirect_depth=_redirect_depth + 1)
+                        return abort
                     
                 except Exception as e:
                     logging.error(f"Error in UI Loop: {e}")
@@ -460,6 +617,8 @@ class AgenticComputerController:
                     
             return f"ระบบหยุดทำงานเนื่องจากครบกำหนด {self.max_steps} ขั้นตอน (ป้องกันการวนลูป)"
         finally:
+            if self.action_guard is not None:
+                self.action_guard.end_session()
             stop_screen_takeover()
 
     def execute_social_workflow(self, platform: str, task: str, target: str = "", content: str = "") -> str:

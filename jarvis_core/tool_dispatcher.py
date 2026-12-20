@@ -124,8 +124,18 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
     # 1. Computer Use & Windows Automation Agent (Serialized via GUI_ACTION_LOCK)
     if name in ("control_computer_agent", "agentic_computer_control"):
         goal = args.get("goal") or args.get("task") or args.get("prompt") or user_raw_message
+        confirmed = bool(args.get("confirmed", False))
+        # Confirmation Gate applies uniformly to both WindowsAutomationAgent and AgenticComputerController
+        from jarvis_core.perception.realtime_control import DangerousActionGate
+        assessment = DangerousActionGate.assess(goal, confirmed=confirmed)
+        if assessment.requires_confirmation:
+            return assessment.prompt_th
         with GUI_ACTION_LOCK:
             agent = get_computer_agent()
+            import inspect
+            sig = inspect.signature(agent.execute_goal)
+            if "confirmed" in sig.parameters:
+                return agent.execute_goal(goal, confirmed=confirmed)
             return agent.execute_goal(goal)
 
     elif name == "execute_computer_action":

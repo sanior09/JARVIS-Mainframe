@@ -207,15 +207,30 @@ def execute_safe_powershell(command: str) -> Dict[str, Any]:
     """
     Execute a PowerShell command safely after inspecting for critical hazards.
     """
-    # Blacklist dangerous destructive patterns
-    dangerous = [
-        "format-volume", "remove-item -recurse c:\\windows", "del /f /s /q c:\\windows",
-        "diskpart", "bcdedit", "stop-computer"
+    import re
+
+    norm_cmd = (command or "").strip().lower()
+    if not norm_cmd:
+        return {"status": "error", "message": "ไม่พบคำสั่งที่ต้องการรันครับ"}
+
+    # Strict regex blacklist (use whitespace boundary for - and / flags, never \b)
+    dangerous_patterns = [
+        (r"\bremove-item\b.*(?:\s)-(?:recurse|r|force|fo)\b", "remove-item -recurse/-force"),
+        (r"\b(ri|rmdir|rd|erase|del)\b.*(?:\s)(?:/[sqf]|-(?:recurse|force))(?:\s|$)", "destructive delete"),
+        (r"\brm\b\s+-[a-z]*[rf]", "rm -r/-f"),
+        (r"\bformat-volume\b|\bclear-disk\b|\binitialize-disk\b", "disk format/wipe"),
+        (r"\bformat\s+[a-z]:", "format drive"),
+        (r"\bdiskpart\b|\bbcdedit\b|\bvssadmin\s+delete\b", "critical system utility"),
+        (r"\bstop-computer\b|\brestart-computer\b|\bshutdown\b", "power control"),
+        (r"\breg\s+delete\b|\bremove-item\s+hk(?:lm|cu):", "registry deletion"),
+        (r"\bcipher\s+/w", "disk wipe"),
     ]
-    norm_cmd = command.lower()
-    for d in dangerous:
-        if d in norm_cmd:
-            return {"status": "error", "message": f"คำสั่งถูกระงับโดยระบบความปลอดภัยเนื่องจากมีความเสี่ยงสูง: '{d}'"}
+    for pattern, label in dangerous_patterns:
+        if re.search(pattern, norm_cmd):
+            return {
+                "status": "blocked",
+                "message": f"คำสั่งถูกระงับโดยระบบความปลอดภัยเนื่องจากมีความเสี่ยงสูง: '{label}'",
+            }
 
     # Optional AST check via CodeSentinel
     try:

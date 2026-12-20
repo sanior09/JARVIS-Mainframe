@@ -113,6 +113,14 @@ def send_live_diff(added: int = 48, removed: int = 12, summary: str = "") -> Non
     """Send live diff statistics: +48 -12 lines"""
     send_to_island("LIVE_DIFF", f"{added}:::{removed}:::{summary}")
 
+def send_answer_to_island(query: str, answer: str) -> None:
+    """Show VoiceOS-style expanded Notch answer card with query + multi-line response."""
+    send_to_island("ANSWER", f"{query}:::{answer}")
+
+def send_toggle_apps_drawer() -> None:
+    """Toggle Connected Apps & Modules drawer inside Dynamic Island."""
+    send_to_island("APPS_DRAWER", "")
+
 def send_attach_file(file_path: str) -> None:
     """Send IPC command to attach a file to Dynamic Island chat input"""
     send_to_island("ATTACH_FILE", file_path)
@@ -1368,9 +1376,13 @@ class CircularIconButton(QPushButton):
 
 class DynamicIsland(QWidget):
     DEFAULT_W = 210
-    DEFAULT_H = 38
-    EXPANDED_W = 365
-    EXPANDED_H = 130
+    DEFAULT_H = 36
+    EXPANDED_W = 460
+    EXPANDED_H = 148
+    NOTCH_ANSWER_W = 460
+    NOTCH_ANSWER_H = 275
+    NOTCH_APPS_W = 440
+    NOTCH_APPS_H = 320
     CAMERA_W = 320
     CAMERA_H = 280
     TOAST_W = 380
@@ -1435,6 +1447,13 @@ class DynamicIsland(QWidget):
         self._media_timer = QTimer(self)
         self._media_timer.setSingleShot(True)
         self._media_timer.timeout.connect(self._dismiss_media)
+
+        # ── VoiceOS-Style Notch Answer & Apps Drawer Variables ──
+        self._is_answer: bool = False
+        self._is_apps_drawer: bool = False
+        self._answer_timer = QTimer(self)
+        self._answer_timer.setSingleShot(True)
+        self._answer_timer.timeout.connect(self._dismiss_answer)
 
 
         # ── Drag & Drop Variables ──
@@ -1669,6 +1688,32 @@ class DynamicIsland(QWidget):
 
         self.chat_input_row.setVisible(False)
         layout.addWidget(self.chat_input_row)
+
+        # ── VoiceOS-Style Notch Answer Card, Apps Drawer & Footer ──
+        try:
+            from modules.dynamic_island_notch import (
+                NotchAnswerCard,
+                NotchAppsDrawer,
+                NotchFooterBar,
+            )
+            self.notch_answer_card = NotchAnswerCard(self)
+            self.notch_answer_card.open_requested.connect(self._open_answer_dashboard)
+            self.notch_answer_card.setVisible(False)
+            layout.addWidget(self.notch_answer_card, 1)
+
+            self.notch_apps_drawer = NotchAppsDrawer(self, on_toggle=self._on_notch_app_toggled)
+            self.notch_apps_drawer.setVisible(False)
+            layout.addWidget(self.notch_apps_drawer, 1)
+
+            self.notch_footer = NotchFooterBar(self)
+            self.notch_footer.apps_clicked.connect(self._toggle_apps_drawer)
+            self.notch_footer.setVisible(False)
+            layout.addWidget(self.notch_footer)
+        except Exception as _notch_err:
+            logger.warning(f"[ISLAND] Notch UI components unavailable: {_notch_err}")
+            self.notch_answer_card = None
+            self.notch_apps_drawer = None
+            self.notch_footer = None
         
         self.media_label = QLabel(self)
         self.media_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1698,33 +1743,29 @@ class DynamicIsland(QWidget):
     def paintEvent(self, event) -> None:  # type: ignore
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        r = 18.0 
+        r = 18.0
         path = QPainterPath()
         path.addRoundedRect(0.0, 0.0, float(self.width()), float(self.height()), r, r)
 
-        # ── Dynamic Border & Background Styles ──
+        # ── Dynamic Border & Background Styles (Original J.A.R.V.I.S. Cyan HUD Pill) ──
         if getattr(self, '_is_drag_over', False):
-            # Glowing dashed border during file drag-over
             pen = QPen(QColor(0, 229, 255, 230), 2.0, Qt.PenStyle.DashLine)
             painter.setPen(pen)
-            painter.fillPath(path, QColor(0, 40, 70, 210))
-        elif getattr(self, '_is_toast', False):
-            # Glowing cyan/blue border for notification toasts
-            pen = QPen(QColor(0, 229, 255, 190), 1.5)
+            painter.fillPath(path, QColor(0, 40, 70, 215))
+        elif getattr(self, '_is_toast', False) or getattr(self, '_is_answer', False) or getattr(self, '_is_apps_drawer', False):
+            pen = QPen(QColor(0, 229, 255, 195), 1.5)
             painter.setPen(pen)
-            painter.fillPath(path, QColor(10, 18, 30, 220))
+            painter.fillPath(path, QColor(10, 15, 26, 245))
         elif getattr(self, '_current_status', '') in ['TOOL_RUNNING', 'PROGRESS']:
-            # Pulsating border while working
             import math
             import time
-            pulse = int((math.sin(time.time() * 6) + 1) * 75) + 50 # 50 to 200
+            pulse = int((math.sin(time.time() * 6) + 1) * 75) + 55
             pen = QPen(QColor(0, 229, 255, pulse), 1.5)
             painter.setPen(pen)
-            painter.fillPath(path, QColor(10, 18, 30, 220))
-            # Keep repainting to animate the pulse
+            painter.fillPath(path, QColor(10, 18, 30, 235))
             QTimer.singleShot(50, self.update)
         else:
-            # Standard HUD glassmorphism (Crisp luminous cyan border + sleek dark glass)
+            # Original sleek dark HUD pill with luminous cyan border
             pen = QPen(QColor(0, 229, 255, 200), 1.5)
             painter.setPen(pen)
             painter.fillPath(path, QColor(10, 15, 26, 245))
@@ -1760,6 +1801,8 @@ class DynamicIsland(QWidget):
             self._gauge_timer.stop()
         if self._is_diff:
             self._diff_timer.stop()
+        if getattr(self, '_is_answer', False):
+            self._answer_timer.stop()
         if not self.media_label.isHidden():
             self._media_timer.stop()  # Pause media dismissal while inspecting
         self._update_size_based_on_state()
@@ -1777,6 +1820,8 @@ class DynamicIsland(QWidget):
             self._gauge_timer.start(2500)
         if self._is_diff:
             self._diff_timer.start(2000)
+        if getattr(self, '_is_answer', False):
+            self._answer_timer.start(5000)
         if not self.media_label.isHidden():
             self._media_timer.start(3000)  # Auto-close media 3s after cursor leaves
         self._update_size_based_on_state()
@@ -1818,25 +1863,26 @@ class DynamicIsland(QWidget):
             self.toast_widget.setVisible(True)
             self._resize_smooth(self.TOAST_W, self.TOAST_H)
             return
-        elif self._is_hovered:
+        elif getattr(self, '_is_apps_drawer', False) and getattr(self, 'notch_apps_drawer', None) is not None:
             self.top_bar_widget.setVisible(True)
             self.toast_widget.setVisible(False)
             self.agent_event_widget.setVisible(False)
             self.usage_gauge_widget.setVisible(False)
             self.live_diff_widget.setVisible(False)
             if hasattr(self, 'model_pills_widget'):
-                self.model_pills_widget.setVisible(True)
+                self.model_pills_widget.setVisible(False)
             if hasattr(self, 'attachment_badge_widget'):
-                self.attachment_badge_widget.setVisible(bool(getattr(self, '_attached_file_path', None)))
+                self.attachment_badge_widget.setVisible(False)
             if hasattr(self, 'chat_input_row'):
                 self.chat_input_row.setVisible(True)
-            self.chat_input.setVisible(True)
-            self.chat_input.setFocus()
-            target_h = self.EXPANDED_H + 25
-            if getattr(self, '_attached_file_path', None):
-                target_h += 24
-            self._resize_smooth(self.EXPANDED_W, target_h)
-        else:
+            if getattr(self, 'notch_answer_card', None) is not None:
+                self.notch_answer_card.setVisible(False)
+            self.notch_apps_drawer.setVisible(True)
+            if getattr(self, 'notch_footer', None) is not None:
+                self.notch_footer.setVisible(True)
+            self._resize_smooth(self.NOTCH_APPS_W, self.NOTCH_APPS_H)
+            return
+        elif getattr(self, '_is_answer', False) and getattr(self, 'notch_answer_card', None) is not None:
             self.top_bar_widget.setVisible(True)
             self.toast_widget.setVisible(False)
             self.agent_event_widget.setVisible(False)
@@ -1848,9 +1894,98 @@ class DynamicIsland(QWidget):
                 self.attachment_badge_widget.setVisible(False)
             if hasattr(self, 'chat_input_row'):
                 self.chat_input_row.setVisible(False)
+            if getattr(self, 'notch_apps_drawer', None) is not None:
+                self.notch_apps_drawer.setVisible(False)
+            self.notch_answer_card.setVisible(True)
+            if getattr(self, 'notch_footer', None) is not None:
+                self.notch_footer.setVisible(True)
+            self._resize_smooth(self.NOTCH_ANSWER_W, self.NOTCH_ANSWER_H)
+            return
+        elif self._is_hovered:
+            self.top_bar_widget.setVisible(True)
+            self.toast_widget.setVisible(False)
+            self.agent_event_widget.setVisible(False)
+            self.usage_gauge_widget.setVisible(False)
+            self.live_diff_widget.setVisible(False)
+            if getattr(self, 'notch_answer_card', None) is not None:
+                self.notch_answer_card.setVisible(False)
+            if getattr(self, 'notch_apps_drawer', None) is not None:
+                self.notch_apps_drawer.setVisible(False)
+            if hasattr(self, 'model_pills_widget'):
+                self.model_pills_widget.setVisible(True)
+            if hasattr(self, 'attachment_badge_widget'):
+                self.attachment_badge_widget.setVisible(bool(getattr(self, '_attached_file_path', None)))
+            if hasattr(self, 'chat_input_row'):
+                self.chat_input_row.setVisible(True)
+            if getattr(self, 'notch_footer', None) is not None:
+                self.notch_footer.setVisible(True)
+            self.chat_input.setVisible(True)
+            self.chat_input.setFocus()
+            target_h = self.EXPANDED_H + 34
+            if getattr(self, '_attached_file_path', None):
+                target_h += 24
+            self._resize_smooth(self.EXPANDED_W, target_h)
+        else:
+            self.top_bar_widget.setVisible(True)
+            self.toast_widget.setVisible(False)
+            self.agent_event_widget.setVisible(False)
+            self.usage_gauge_widget.setVisible(False)
+            self.live_diff_widget.setVisible(False)
+            if getattr(self, 'notch_answer_card', None) is not None:
+                self.notch_answer_card.setVisible(False)
+            if getattr(self, 'notch_apps_drawer', None) is not None:
+                self.notch_apps_drawer.setVisible(False)
+            if getattr(self, 'notch_footer', None) is not None:
+                self.notch_footer.setVisible(False)
+            if hasattr(self, 'model_pills_widget'):
+                self.model_pills_widget.setVisible(False)
+            if hasattr(self, 'attachment_badge_widget'):
+                self.attachment_badge_widget.setVisible(False)
+            if hasattr(self, 'chat_input_row'):
+                self.chat_input_row.setVisible(False)
             self.chat_input.setVisible(False)
             self.chat_input.clearFocus()
             self._resize_smooth(self.DEFAULT_W, self.DEFAULT_H)
+
+    def show_answer(self, query: str, answer: str, duration: int = 12000) -> None:
+        if getattr(self, 'notch_answer_card', None) is None:
+            self.show_toast(query or "J.A.R.V.I.S.", answer, icon="🤖", duration=duration)
+            return
+        self._is_answer = True
+        self._is_apps_drawer = False
+        self._is_toast = False
+        self._is_agent_event = False
+        self._is_gauge = False
+        self._is_diff = False
+        self.notch_answer_card.set_content(query, answer)
+        self._answer_timer.start(max(3000, int(duration)))
+        self._update_size_based_on_state()
+
+    def _dismiss_answer(self) -> None:
+        self._is_answer = False
+        self._update_size_based_on_state()
+
+    def _toggle_apps_drawer(self) -> None:
+        self._is_apps_drawer = not getattr(self, '_is_apps_drawer', False)
+        if self._is_apps_drawer:
+            self._is_answer = False
+            self._answer_timer.stop()
+        self._update_size_based_on_state()
+
+    def _on_notch_app_toggled(self, app_id: str, enabled: bool) -> None:
+        logger.info(f"[ISLAND NOTCH] App toggle: {app_id} -> {enabled}")
+        try:
+            from jarvis_core.event_bus import get_event_bus
+            get_event_bus().publish("island.app_toggled", {"app_id": app_id, "enabled": enabled}, source="dynamic_island")
+        except Exception:
+            pass
+
+    def _open_answer_dashboard(self) -> None:
+        try:
+            import webbrowser
+            webbrowser.open("http://127.0.0.1:5050")
+        except Exception:
+            pass
 
     # ──────────────────────────────────────────────────────────────────────────
     # 🤖 Coucou Agent Watcher & Gauges Subsystem
@@ -2530,6 +2665,24 @@ class DynamicIsland(QWidget):
         
         def _post_data():
             try:
+                # ── Direct Fast-Path Screen Q&A (bypasses LangGraph/Memory/Reflection) ──
+                if not file_to_send and text:
+                    try:
+                        from jarvis_core.perception.fast_screen_qa import (
+                            is_fast_screen_qa_query,
+                            run_fast_screen_qa,
+                        )
+                        if is_fast_screen_qa_query(text):
+                            res = run_fast_screen_qa(text, include_island=True)
+                            if res.get("ok"):
+                                send_buddy_mood("happy")
+                            else:
+                                send_buddy_mood("alert")
+                                send_answer_to_island(text[:120], res.get("error", "วิเคราะห์หน้าจอไม่สำเร็จ"))
+                            return
+                    except Exception as _fqa_err:
+                        logger.warning(f"[ISLAND] Fast-Path Screen Q&A fallback: {_fqa_err}")
+
                 payload = {
                     "model": selected_model,
                     "channel": "dynamic_island"
@@ -2869,6 +3022,17 @@ class DynamicIsland(QWidget):
                     title = subparts[0].strip()
                     msg = subparts[1].strip()
                 self.show_toast(title, msg, icon=icon)
+                return
+
+            if status == "ANSWER":
+                q, a = ("", detail)
+                if ":::" in detail:
+                    q, a = detail.split(":::", 1)
+                self.show_answer(q.strip(), a.strip())
+                return
+
+            if status == "APPS_DRAWER":
+                self._toggle_apps_drawer()
                 return
 
             if status == "ALERT":

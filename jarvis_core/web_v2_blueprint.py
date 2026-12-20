@@ -309,6 +309,35 @@ def security_status():
     )
 
 
+@subsystems_v2_bp.route("/vision/fast_qa", methods=["POST"])
+def vision_fast_qa():
+    from jarvis_core.perception.fast_screen_qa import run_fast_screen_qa
+    body = request.get_json(silent=True) or {}
+    question = str(body.get("question", "")).strip() or "สรุปสิ่งที่อยู่บนหน้าจอตอนนี้"
+    include_island = bool(body.get("include_island", True))
+    res = run_fast_screen_qa(question=question, include_island=include_island)
+    status_code = 200 if res.get("ok") else 503
+    return jsonify(res), status_code
+
+
+@subsystems_v2_bp.route("/computer/status", methods=["GET"])
+def computer_control_status():
+    from jarvis_core.perception.realtime_control import get_action_guard
+    guard = get_action_guard()
+    return jsonify({"ok": True, "realtime_control": guard.get_status()})
+
+
+@subsystems_v2_bp.route("/computer/interrupt", methods=["POST"])
+def computer_control_interrupt():
+    from jarvis_core.perception.realtime_control import get_action_guard
+    body = request.get_json(silent=True) or {}
+    reason = str(body.get("reason", "api_interrupt"))
+    redirect_goal = body.get("redirect_goal")
+    guard = get_action_guard()
+    guard.request_interrupt(reason=reason, redirect_goal=redirect_goal)
+    return jsonify({"ok": True, "realtime_control": guard.get_status()})
+
+
 def register_subsystems_v2_routes(app: Any) -> bool:
     """Idempotently register Phase B–F subsystem routes on a Flask app."""
     _ensure_subsystems_registered()

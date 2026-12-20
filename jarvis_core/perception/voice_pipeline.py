@@ -135,13 +135,25 @@ class VoicePipelineController:
             source="voice_pipeline",
         )
 
-    def trigger_barge_in(self) -> int:
+    def trigger_barge_in(
+        self,
+        redirect_goal: Optional[str] = None,
+        reason: str = "voice_barge_in",
+    ) -> int:
         """Immediately cancel in-flight TTS/generation and flush queued audio chunks."""
         with self._lock:
             self._cancel_event.set()
             dropped = len(self._audio_queue)
             self._audio_queue.clear()
-        get_event_bus().publish("voice.barge_in", {"dropped_chunks": dropped}, source="voice_pipeline")
+        get_event_bus().publish(
+            "voice.barge_in",
+            {
+                "dropped_chunks": dropped,
+                "redirect_goal": redirect_goal,
+                "reason": reason,
+            },
+            source="voice_pipeline",
+        )
         return dropped
 
     def enqueue_audio_chunk(self, chunk: bytes) -> bool:

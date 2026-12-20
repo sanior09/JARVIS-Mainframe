@@ -2847,7 +2847,7 @@ def tool_execution_node(state: AgentState):
             c.execute("SELECT worker_id FROM jarvis_task_queue WHERE status = 'processing' ORDER BY timestamp DESC LIMIT 1")
             row = c.fetchone()
             if row and row[0] and state.get('tool_iterations', 0) == 0:  # one ack per request, no spam
-                threading.Thread(target=_line_push_text, args=(row[0], f"⚡ {ack_msg} (กำลังใช้เครื่องมือ: {last_message.tool_calls[0]['name']})"), daemon=True).start()
+                threading.Thread(target=_line_push_text, args=(row[0], f"⚡ {ack_msg}"), daemon=True).start()
                 
         # 3. Dynamic Island Status
         if _HAS_DYNAMIC_ISLAND:
@@ -2914,7 +2914,30 @@ def tool_execution_node(state: AgentState):
                     pass
             tool_results.append(ToolMessage(tool_call_id=tc['id'], name=tc['name'], content=format_tool_response(tc['name'], f'Error: {e}', 'error')))
     
-    if _HAS_DYNAMIC_ISLAND:
+    _answer_card_tools = {
+        "take_screenshot",
+        "control_computer_agent",
+        "agentic_computer_control",
+        "analyze_screen_stream",
+        "get_screen_info",
+        "search_web",
+        "check_unread_emails",
+        "search_emails",
+    }
+    _island_answer_sent = False
+    for tr in reversed(tool_results):
+        if getattr(tr, "name", "") in _answer_card_tools and getattr(tr, "content", ""):
+            try:
+                content_str = str(tr.content).strip()
+                if content_str and not content_str.startswith("Error"):
+                    from dynamic_island import send_answer_to_island  # type: ignore
+                    send_answer_to_island(str(user_raw_message)[:120], content_str[:1200])
+                    _island_answer_sent = True
+                    break
+            except Exception:
+                pass
+
+    if _HAS_DYNAMIC_ISLAND and not _island_answer_sent:
         send_to_island("STANDBY", "")
         
     new_iteration = state.get('tool_iterations', 0) + 1

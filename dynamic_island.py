@@ -30,7 +30,9 @@ from modules.dynamic_island import (
     send_buddy_skin,
     send_agent_event,
     send_usage_gauge,
-    send_live_diff
+    send_live_diff,
+    send_answer_to_island,
+    send_toggle_apps_drawer
 )
 
 if __name__ == "__main__":
