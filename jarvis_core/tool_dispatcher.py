@@ -162,13 +162,18 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
         with GUI_ACTION_LOCK:
             agent = get_computer_agent()
             active = agent.get_active_window()
-            windows = agent.list_open_windows()
+            visible_windows = agent.list_open_windows(include_system=False, include_minimized=False)
+            all_user_windows = agent.list_open_windows(include_system=False, include_minimized=True)
+            visible_hwnds = {w.hwnd for w in visible_windows}
+            minimized_windows = [w for w in all_user_windows if w.hwnd not in visible_hwnds]
             return {
                 "screen_width": agent.screen_width,
                 "screen_height": agent.screen_height,
                 "active_window": active.title if active else None,
-                "open_windows_count": len(windows),
-                "open_windows": [w.title for w in windows[:10]],
+                "open_windows_count": len(visible_windows),
+                "open_windows": [w.title for w in visible_windows[:10]],
+                "minimized_windows_count": len(minimized_windows),
+                "minimized_windows": [w.title for w in minimized_windows[:10]],
             }
 
     # 2. OS Service & Processes

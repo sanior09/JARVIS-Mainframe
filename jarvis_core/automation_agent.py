@@ -268,8 +268,43 @@ class WindowsAutomationAgent:
             process_name=pname,
         )
 
-    def list_open_windows(self) -> List[WindowInfo]:
-        """Enumerate all visible top-level desktop windows."""
+    _SYSTEM_WINDOW_TITLES = frozenset({
+        "program manager",
+        "windows input experience",
+        "ประสบการณ์การป้อนข้อมูลของ windows",
+        "microsoft text input application",
+        "default ime",
+        "msctfime ui",
+    })
+    _SYSTEM_WINDOW_PROCESSES = frozenset({
+        "textinputhost.exe",
+        "searchhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+    })
+
+    def _is_window_cloaked(self, hwnd: int) -> bool:
+        """Detects hidden/cloaked UWP or system shell windows via DWM."""
+        try:
+            dwmapi = ctypes.windll.dwmapi
+            cloaked = ctypes.c_int(0)
+            DWMWA_CLOAKED = 14
+            hr = dwmapi.DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            return hr == 0 and cloaked.value != 0
+        except Exception:
+            return False
+
+    def list_open_windows(
+        self,
+        include_system: bool = False,
+        include_minimized: bool = True,
+    ) -> List[WindowInfo]:
+        """Enumerate visible top-level desktop windows (filters Windows shell/IME noise by default)."""
         windows: List[WindowInfo] = []
         if not self.user32:
             return windows
@@ -278,12 +313,18 @@ class WindowsAutomationAgent:
 
         def enum_windows_callback(hwnd: int, _: Any) -> bool:
             if self.user32.IsWindowVisible(hwnd):
+                if not include_minimized and self.user32.IsIconic(hwnd):
+                    return True
+                if not include_system and self._is_window_cloaked(hwnd):
+                    return True
                 length = self.user32.GetWindowTextLengthW(hwnd)
                 if length > 0:
                     buf = ctypes.create_unicode_buffer(length + 1)
                     self.user32.GetWindowTextW(hwnd, buf, length + 1)
                     title = buf.value.strip()
                     if title:
+                        if not include_system and title.lower() in self._SYSTEM_WINDOW_TITLES:
+                            return True
                         rect = ctypes.wintypes.RECT()
                         self.user32.GetWindowRect(hwnd, ctypes.byref(rect))
                         # Only include non-zero sized windows
@@ -295,6 +336,8 @@ class WindowsAutomationAgent:
                                 pname = psutil.Process(pid.value).name()
                             except Exception:
                                 pass
+                            if not include_system and pname.lower() in self._SYSTEM_WINDOW_PROCESSES:
+                                return True
                             windows.append(WindowInfo(
                                 hwnd=hwnd,
                                 title=title,
