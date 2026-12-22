@@ -24,7 +24,11 @@ class Config:
         self.GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
         self.MODEL_NAME: str = os.getenv("GROQ_DEFAULT_MODEL", "llama-3.3-70b-versatile")
         self.SAFE_ZONE_PATH: str = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        self.DB_PATH: str = os.path.join(self.SAFE_ZONE_PATH, "data", "jarvis_memory.db")
+        try:
+            from jarvis_core.database import JARVIS_DB_PATH
+            self.DB_PATH: str = JARVIS_DB_PATH
+        except Exception:
+            self.DB_PATH: str = os.path.join(self.SAFE_ZONE_PATH, "data", "jarvis.db")
         self.STATUS_FILE: str = os.path.join(self.SAFE_ZONE_PATH, "data", "os_agent_status.json")
         self.LOG_FILE: str = os.path.join(self.SAFE_ZONE_PATH, "reports", "agent_core.log")
         self.AUDIT_LOG_FILE: str = os.path.join(self.SAFE_ZONE_PATH, "audit_payload.log")

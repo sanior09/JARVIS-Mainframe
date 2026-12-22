@@ -25,7 +25,10 @@ class KnowledgeGraphEngine:
     _instance = None
     _lock = threading.Lock()
 
-    def __new__(cls, db_path="c:/JARVIS/data/jarvis_knowledge_graph.db"):
+    def __new__(cls, db_path: str = None):
+        if db_path is None:
+            from jarvis_core.database import KNOWLEDGE_GRAPH_DB_PATH
+            db_path = KNOWLEDGE_GRAPH_DB_PATH
         with cls._lock:
             if cls._instance is None:
                 cls._instance = super(KnowledgeGraphEngine, cls).__new__(cls)

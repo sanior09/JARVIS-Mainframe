@@ -33,11 +33,15 @@ if MODULES_DIR not in sys.path:
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-# Database Paths
-JARVIS_DB_PATH = os.path.join(DATA_DIR, "jarvis.db")
-MEMORY_DB_PATH = os.path.join(DATA_DIR, "jarvis_memory.db")
-CHECKPOINTS_DB_PATH = os.path.join(DATA_DIR, "jarvis_checkpoints.sqlite")
-KNOWLEDGE_GRAPH_DB_PATH = os.path.join(DATA_DIR, "jarvis_knowledge_graph.db")
+# Database Paths (single source of truth: jarvis_core.database)
+from jarvis_core.database import (
+    ANOMALY_DB_PATH,
+    CHECKPOINTS_DB_PATH,
+    JARVIS_DB_PATH,
+    KNOWLEDGE_GRAPH_DB_PATH,
+    LEGACY_MEMORY_DB_PATH as MEMORY_DB_PATH,
+    TIERED_MEMORY_DB_PATH,
+)
 
 # API Keys & Credentials
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")

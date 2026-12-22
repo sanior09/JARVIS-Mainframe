@@ -20,7 +20,10 @@ except ImportError:
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
-DB_PATH = os.path.join(DATA_DIR, "memory_core.db")
+try:
+    from jarvis_core.database import ANOMALY_DB_PATH as DB_PATH
+except Exception:
+    DB_PATH = os.path.join(DATA_DIR, "memory_core.db")
 logger = logging.getLogger("JarvisAnomaly")
 
 def init_anomaly_db():

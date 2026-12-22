@@ -12,8 +12,33 @@ from typing import Any
 
 _CORE_DIR = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_CORE_DIR)
-_DATA_DB = os.path.join(_PROJECT_ROOT, "data", "jarvis.db")
-JARVIS_DB_PATH = _DATA_DB if os.path.exists(_DATA_DB) or os.path.exists(os.path.join(_PROJECT_ROOT, "data")) else "jarvis.db"
+_DATA_DIR = os.path.join(_PROJECT_ROOT, "data")
+_DATA_DB = os.path.join(_DATA_DIR, "jarvis.db")
+JARVIS_DB_PATH = _DATA_DB if os.path.exists(_DATA_DB) or os.path.exists(_DATA_DIR) else "jarvis.db"
+
+# Canonical separated storage paths (Clean 3-Store Separation)
+CHECKPOINTS_DB_PATH = os.path.join(_DATA_DIR, "jarvis_checkpoints.sqlite")
+TIERED_MEMORY_DB_PATH = os.path.join(_DATA_DIR, "jarvis_tiered_memory.db")
+KNOWLEDGE_GRAPH_DB_PATH = os.path.join(_DATA_DIR, "jarvis_knowledge_graph.db")
+ANOMALY_DB_PATH = os.path.join(_DATA_DIR, "memory_core.db")
+LEGACY_MEMORY_DB_PATH = os.path.join(_DATA_DIR, "jarvis_memory.db")
+CHROMA_DB_DIR = os.path.join(_PROJECT_ROOT, "chroma_db")
+DB_BACKUP_DIR = os.path.join(_DATA_DIR, "backups")
+DB_ARCHIVE_DIR = os.path.join(_DATA_DIR, "archive")
+
+
+def get_storage_layout() -> dict[str, str]:
+    """Return canonical paths for every J.A.R.V.I.S. memory/state store."""
+    return {
+        "main_db": JARVIS_DB_PATH,
+        "checkpoints_db": CHECKPOINTS_DB_PATH,
+        "tiered_memory_db": TIERED_MEMORY_DB_PATH,
+        "knowledge_graph_db": KNOWLEDGE_GRAPH_DB_PATH,
+        "anomaly_db": ANOMALY_DB_PATH,
+        "chroma_db_dir": CHROMA_DB_DIR,
+        "backup_dir": DB_BACKUP_DIR,
+        "archive_dir": DB_ARCHIVE_DIR,
+    }
 
 
 class ThreadSafeDB:

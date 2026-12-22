@@ -27,7 +27,10 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-DEFAULT_DB_PATH = os.path.join(BASE_DIR, "data", "jarvis_memory.db")
+from jarvis_core.database import (
+    JARVIS_DB_PATH as DEFAULT_DB_PATH,
+    get_storage_layout,
+)
 
 
 _TELEMETRY_CACHE: Dict[str, Any] = {}
@@ -224,6 +227,33 @@ def check_database_and_cache(db_path: str = DEFAULT_DB_PATH, deep_check: bool = 
     else:
         db_results["integrity"] = "not_found"
 
+    # Per-store footprint breakdown across the separated storage layout
+    stores: Dict[str, Any] = {}
+    for store_key, store_path in get_storage_layout().items():
+        if store_key in ("backup_dir", "archive_dir"):
+            continue
+        if os.path.isfile(store_path):
+            stores[store_key] = {
+                "path": store_path,
+                "exists": True,
+                "size_mb": round(os.path.getsize(store_path) / (1024 * 1024), 3),
+            }
+        elif os.path.isdir(store_path):
+            dir_bytes = 0
+            for root, _, files in os.walk(store_path):
+                for fn in files:
+                    try:
+                        dir_bytes += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+            stores[store_key] = {
+                "path": store_path,
+                "exists": True,
+                "size_mb": round(dir_bytes / (1024 * 1024), 3),
+            }
+        else:
+            stores[store_key] = {"path": store_path, "exists": False, "size_mb": 0.0}
+
     # Check cache directory sizes
     caches = {}
     cache_dirs = [
@@ -255,6 +285,7 @@ def check_database_and_cache(db_path: str = DEFAULT_DB_PATH, deep_check: bool = 
     return {
         "status": "success",
         "database": db_results,
+        "stores": stores,
         "caches": caches
     }
 

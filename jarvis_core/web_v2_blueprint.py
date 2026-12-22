@@ -152,10 +152,13 @@ def subsystems_overview():
 @subsystems_v2_bp.route("/memory/stats", methods=["GET"])
 def memory_stats():
     svcs = _ensure_subsystems_registered()
+    from jarvis_core.server_monitor import check_database_and_cache
+    store_report = check_database_and_cache(deep_check=False)
     return jsonify(
         {
             "ok": True,
             "stats": svcs["tiered_memory"].stats(),
+            "stores": store_report.get("stores", {}),
             "postgres_contract": PostgresBackendContract().status(),
         }
     )

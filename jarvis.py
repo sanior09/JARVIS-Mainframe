@@ -175,7 +175,12 @@ warnings.filterwarnings("ignore")
 # ==========================================
 # GLOBAL STATE & THREAD-SAFE DB WRAPPER
 # ==========================================
-from jarvis_core.database import ThreadSafeDB, JARVIS_DB_PATH
+from jarvis_core.database import (
+    ThreadSafeDB,
+    JARVIS_DB_PATH,
+    CHECKPOINTS_DB_PATH,
+    TIERED_MEMORY_DB_PATH,
+)
 
 voice_engine = None
 NEURO_STATE = None
@@ -3056,6 +3061,25 @@ def store_episodic_memory(user_msg: str, ai_response: str):
     except Exception as ce:
         logger.debug(f"[COGNITIVE EVOLUTION] Episodic store note: {ce}")
 
+    # --- Phase D TieredMemoryManager sync (non-blocking daemon thread) ---
+    def _sync_tiered_memory() -> None:
+        try:
+            from jarvis_core.memory.tiered_memory import (
+                MemoryTier as _TM_Tier,
+                TieredMemoryManager as _TM_Mgr,
+            )
+            tm = _TM_Mgr(db_path=TIERED_MEMORY_DB_PATH)
+            tm.add_memory(
+                content=f"User: {user_msg} | JARVIS: {ai_response}",
+                tier=_TM_Tier.EPISODIC,
+                source="mainframe_dialogue",
+                metadata={"channel": "mainframe"},
+            )
+        except Exception as _tm_err:
+            logger.debug(f"[TIERED MEMORY] Sync note: {_tm_err}")
+
+    threading.Thread(target=_sync_tiered_memory, daemon=True).start()
+
     # --- Primary: Temporal Memory (Time-aware, Conflict-safe) ---
     try:
         if temporal_memory:
@@ -4111,10 +4135,9 @@ import threading as _threading
 _checkpoint_local = _threading.local()
 
 def get_checkpoint_conn():
-    """ดึง SQLite connection แบบ Thread-local เพื่อความปลอดภัยของฐานข้อมูล"""
+    """ดึง SQLite connection แบบ Thread-local สำหรับ LangGraph checkpoints (แยกออกจาก jarvis.db)"""
     if not hasattr(_checkpoint_local, 'conn') or _checkpoint_local.conn is None:
-        db_path = os.path.join(BASE_DIR, "data", "jarvis_checkpoints.sqlite")
-        _checkpoint_local.conn = ThreadSafeDB.connect(db_path, timeout=30, check_same_thread=False)
+        _checkpoint_local.conn = ThreadSafeDB.connect(CHECKPOINTS_DB_PATH, timeout=30, check_same_thread=False)
         _checkpoint_local.conn.execute("PRAGMA journal_mode=WAL")
     return _checkpoint_local.conn
 
@@ -5000,10 +5023,13 @@ def initialize_jarvis_core_app():
     try:
         workflow = create_jarvis_workflow()
         
-        conn = ThreadSafeDB.connect(JARVIS_DB_PATH, check_same_thread=False)
+        # Isolate LangGraph checkpoints/writes into dedicated CHECKPOINTS_DB_PATH
+        # so jarvis.db stays small and focused on durable memory & tasks.
+        os.makedirs(os.path.dirname(CHECKPOINTS_DB_PATH), exist_ok=True)
+        conn = ThreadSafeDB.connect(CHECKPOINTS_DB_PATH, check_same_thread=False)
         memory_saver = SqliteSaver(conn)  # type: ignore
         app = workflow.compile(checkpointer=memory_saver)
-        logger.info("● LangGraph Workflow Assembly............... COMPLETED")
+        logger.info(f"● LangGraph Workflow Assembly............... COMPLETED (Checkpoints: {os.path.basename(CHECKPOINTS_DB_PATH)})")
         return app
     except (sqlite3.OperationalError, sqlite3.DatabaseError, sqlite3.IntegrityError) as e:
         logger.error(f"[JARVIS CORE ERROR] Failed to compile workflow matrix: {e}")
@@ -10489,8 +10515,7 @@ def reset_chat():
             c.execute("DELETE FROM calendar_events")
             c.execute("DELETE FROM user_profile")
         
-        db_path = os.path.join(BASE_DIR, "data", "jarvis_checkpoints.sqlite")
-        with ThreadSafeDB.connect(db_path, check_same_thread=False) as cp_conn:
+        with ThreadSafeDB.connect(CHECKPOINTS_DB_PATH, check_same_thread=False) as cp_conn:
             cp_conn.execute("DELETE FROM checkpoints")
             cp_conn.execute("DELETE FROM writes")
             
