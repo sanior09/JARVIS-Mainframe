@@ -25,7 +25,7 @@ class AgentState(TypedDict):
 def run_architect(state: AgentState):
     logger.info("[SWARM] Architect Agent is designing tech spec...")
     user_req = state['messages'][0].content
-    model_name = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     model = genai.GenerativeModel(model_name)
     prompt = f"คุณคือ Architect Agent ออกแบบโครงสร้าง (Tech Spec) สั้นๆ สำหรับโปรเจกต์นี้:\n{user_req}"
     resp = model.generate_content(prompt)
@@ -35,7 +35,7 @@ def run_coder(state: AgentState):
     logger.info("[SWARM] Coder Agent is writing code...")
     tech_spec = state.get('tech_spec', '')
     qa_feedback = state.get('qa_feedback', '')
-    model_name = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+    model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
     model = genai.GenerativeModel(model_name)
     prompt = f"คุณคือ Coder Agent เขียนโค้ด Python จาก Tech Spec นี้:\n{tech_spec}\n"
     if qa_feedback:

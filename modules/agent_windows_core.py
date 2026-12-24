@@ -22,7 +22,7 @@ class Config:
     def __init__(self):
         load_dotenv()
         self.GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
-        self.MODEL_NAME: str = os.getenv("GROQ_DEFAULT_MODEL", "llama-3.3-70b-versatile")
+        self.MODEL_NAME: str = os.getenv("GROQ_DEFAULT_MODEL", "openai/gpt-oss-120b")
         self.SAFE_ZONE_PATH: str = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
         try:
             from jarvis_core.database import JARVIS_DB_PATH
@@ -32,7 +32,7 @@ class Config:
         self.STATUS_FILE: str = os.path.join(self.SAFE_ZONE_PATH, "data", "os_agent_status.json")
         self.LOG_FILE: str = os.path.join(self.SAFE_ZONE_PATH, "reports", "agent_core.log")
         self.AUDIT_LOG_FILE: str = os.path.join(self.SAFE_ZONE_PATH, "audit_payload.log")
-        self.VISION_MODEL: str = "llama-3.2-90b-vision-preview"
+        self.VISION_MODEL: str = os.getenv("GEMINI_FAST_VISION_MODEL", "gemini-2.5-flash")
 
 config = Config()
 
@@ -265,9 +265,9 @@ class LLMProvider:
         self.client = Groq(api_key=api_key.strip().strip('"').strip("'"))
         self.model_candidates = self._get_unique_candidates([
             config.MODEL_NAME,
-            "llama-3.3-70b-versatile",
-            "llama3-70b-8192",
-            "mixtral-8x7b-32768"
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
+            "openai/gpt-oss-20b",
         ])
 
     def _get_unique_candidates(self, candidates: List[str]) -> List[str]:

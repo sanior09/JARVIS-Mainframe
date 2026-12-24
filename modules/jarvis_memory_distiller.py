@@ -27,7 +27,7 @@ def distill_memory():
     files = glob.glob(os.path.join(LEARNED_DATA_DIR, "*.md"))
     processed = 0
     
-    model = genai.GenerativeModel(os.getenv("GEMINI_MODEL", "gemini-3.6-flash"))
+    model = genai.GenerativeModel(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
     
     for file_path in files:
         filename = os.path.basename(file_path)

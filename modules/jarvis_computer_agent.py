@@ -22,7 +22,7 @@ class AgenticComputerController:
             try:
                 import google.generativeai as genai
                 genai.configure(api_key=api_key)
-                gem_model = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+                gem_model = os.getenv("GEMINI_FAST_VISION_MODEL", "gemini-2.5-flash")
                 self.model = genai.GenerativeModel(gem_model)
             except Exception as e:
                 logging.warning(f"Failed to initialize Gemini Vision for computer agent: {e}")

@@ -54,11 +54,11 @@ WEATHER_API_KEY = os.getenv("OPENWEATHER_API_KEY") or os.getenv("WEATHER_API_KEY
 HA_URL = (os.getenv("HOME_ASSISTANT_URL") or os.getenv("HA_URL", "http://homeassistant.local:8123")).rstrip("/")
 HA_TOKEN = os.getenv("HOME_ASSISTANT_TOKEN") or os.getenv("HA_TOKEN", "")
 
-# LLM Models
+# LLM Models (aligned with verified active models — 2026-12)
 GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "qwen/qwen3.8-27b")
-GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+GROQ_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "")  # Legacy Groq vision models retired; use Gemini Vision
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
 # Voice & Audio Settings
 STT_LANGUAGE = os.getenv("STT_LANGUAGE", "th-TH")

@@ -85,7 +85,7 @@ class JarvisRAGEngine:
             if self.groq_client:
                 # Use Groq Llama 3 for fast RAG synthesis
                 completion = self.groq_client.chat.completions.create(
-                    model=os.getenv("GROQ_DEFAULT_MODEL", "llama-3.3-70b-versatile"),
+                    model=os.getenv("GROQ_DEFAULT_MODEL", "openai/gpt-oss-120b"),
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": prompt}
@@ -96,7 +96,7 @@ class JarvisRAGEngine:
                 return completion.choices[0].message.content
             elif self.gemini_api_key:
                 genai.configure(api_key=self.gemini_api_key)
-                model = genai.GenerativeModel(os.getenv("GEMINI_MODEL", "gemini-3.6-flash"))
+                model = genai.GenerativeModel(os.getenv("GEMINI_MODEL", "gemini-2.5-flash"))
                 response = model.generate_content(f"{system_prompt}\n\n{prompt}")
                 return response.text
             else:

@@ -3710,8 +3710,6 @@ def _call_groq_model_local(
                 "qwen/qwen3.8-27b",
                 "openai/gpt-oss-120b",
                 "openai/gpt-oss-20b",
-                "llama-3.3-70b-versatile",
-                "llama-3.1-8b-instant",
             ]
         seen: set[str] = set()
         model_candidates: list[str] = [
@@ -9050,7 +9048,7 @@ def fast_autonomous_chat(user_message: str) -> str:
                 if gemini_key:
                     client_gemini = genai.Client(api_key=gemini_key)
                     g_res = client_gemini.models.generate_content(
-                        model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
+                        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
                         contents=[f"{system_prompt}\n\nผู้ใช้: {user_message}"],
                         config=types.GenerateContentConfig(temperature=0.6, max_output_tokens=250)
                     )
@@ -9068,7 +9066,7 @@ def fast_autonomous_chat(user_message: str) -> str:
         if not msg_content:
             client = Groq(api_key=GROQ_API_KEY, max_retries=0)
             primary_fast = os.getenv("GROQ_FAST_MODEL", "qwen/qwen3.8-27b")
-            candidate_models = [primary_fast, "llama-3.1-8b-instant", "llama-3.3-70b-versatile"]
+            candidate_models = [primary_fast, "openai/gpt-oss-20b", "openai/gpt-oss-120b"]
             # Deduplicate preserving order
             seen_models = set()
             uniq_models = [m for m in candidate_models if not (m in seen_models or seen_models.add(m))]
@@ -9118,7 +9116,7 @@ def fast_autonomous_chat(user_message: str) -> str:
                 if gemini_key:
                     client_gemini = genai.Client(api_key=gemini_key)
                     g_res = client_gemini.models.generate_content(
-                        model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
+                        model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
                         contents=[f"{system_prompt}\n\nผู้ใช้: {user_message}"],
                         config=types.GenerateContentConfig(temperature=0.6, max_output_tokens=250)
                     )
@@ -10274,7 +10272,7 @@ def get_metrics_api():
             "success_today": 0,
             "errors_today": 0,
             "active_model": (
-                os.getenv("GEMINI_MODEL", "gemini-3.6-flash") if getattr(ai_router, "GLOBAL_PRIMARY_ENGINE", "") == "gemini"
+                os.getenv("GEMINI_MODEL", "gemini-2.5-flash") if getattr(ai_router, "GLOBAL_PRIMARY_ENGINE", "") == "gemini"
                 else f"ollama-{os.getenv('OLLAMA_MODEL', 'llama3')}" if getattr(ai_router, "GLOBAL_PRIMARY_ENGINE", "") == "ollama"
                 else (GROQ_MODEL if 'GROQ_MODEL' in globals() else "qwen3.8-27b").split("/")[-1]
             ),
