@@ -226,6 +226,33 @@ class SwarmAgent:
             logger.warning(f"[{self.name}] Native deliberation failed: {e}")
             return f"[{self.name} Offline - Native Core Unavailable]"
 
+    def _fast_gemini_council_call(self, user_payload: str, timeout_sec: float = 12.0) -> Optional[str]:
+        """Fast cloud deliberation via Gemini Flash (avoids Groq 8k TPM 429 bottleneck across 7 agents)."""
+        api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        if not api_key:
+            return None
+        try:
+            import google.generativeai as genai  # type: ignore
+            genai.configure(api_key=api_key)
+            prompt = (
+                f"{self.system_prompt}\n\n"
+                "[กฎสภา AI: ตอบเป็นภาษาไทยเท่านั้น (ยกเว้นชื่อรุ่น/ศัพท์เทคนิคอังกฤษ) ห้ามตอบเป็นภาษาจีน "
+                "กระชับตรงประเด็น 3-4 บรรทัด/ข้อ ไม่ใส่คำทักทายหรือคำปิดท้าย]\n\n"
+                f"{user_payload}"
+            )
+            for model_name in ("gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+                try:
+                    m = genai.GenerativeModel(model_name)
+                    resp = m.generate_content(prompt, request_options={"timeout": timeout_sec})
+                    txt = (getattr(resp, "text", "") or "").strip()
+                    if txt:
+                        return txt
+                except Exception:
+                    continue
+        except Exception:
+            return None
+        return None
+
     def deliberate(self, context: str, query: str, use_native_core: bool = False) -> str:
         if use_native_core or os.getenv("JARVIS_SWARM_NATIVE", "0") == "1":
             logger.info(f"[{self.name}] Deliberating on JarvisCore neural checkpoint...")
@@ -239,8 +266,15 @@ class SwarmAgent:
         if mem_hint:
             user_payload = f"Recent Agent Memory:\n{mem_hint}\n\n{user_payload}"
 
+        # Primary fast path for Cloud Council: Gemini Flash (zero Groq 8k TPM contention across 7 parallel agents)
+        gem_out = self._fast_gemini_council_call(user_payload)
+        if gem_out:
+            logger.info(f"[{self.name}] Output generated via Gemini Flash ({len(gem_out)} chars)")
+            self.remember(query, gem_out)
+            return gem_out
+
         messages = [
-            {"role": "system", "content": self.system_prompt},
+            {"role": "system", "content": f"{self.system_prompt}\nตอบเป็นภาษาไทยเท่านั้น กระชับ 3-4 บรรทัด"},
             {"role": "user", "content": user_payload},
         ]
 
@@ -545,11 +579,14 @@ class AgentCouncil:
             notes=notes,
         )
 
-    def _determine_execution_mode(self, num_agents: int) -> Tuple[str, int]:
+    def _determine_execution_mode(self, num_agents: int, native_mode: bool = False) -> Tuple[str, int]:
         """
-        LOW_RESOURCE / CRITICAL pressure -> sequential (1 worker).
-        BALANCED / MAINFRAME -> parallel bounded by DynamicHardwareGovernor.
+        Cloud API deliberation is lightweight HTTP I/O -> always run all 7 agents
+        in parallel (cuts ~109s sequential Groq wait down to ~8-15s!).
+        Local native checkpoints still obey DynamicHardwareGovernor memory limits.
         """
+        if not native_mode:
+            return ("parallel" if num_agents > 1 else "sequential", max(1, min(num_agents, 7)))
         try:
             from jarvis_core.hardware_governor import HardwareProfile, PressureState, get_hardware_governor
 
@@ -562,7 +599,7 @@ class AgentCouncil:
             workers = max(1, min(num_agents, gov.recommended_worker_limit(snap)))
             return ("parallel" if workers > 1 else "sequential", workers)
         except Exception:
-            return ("parallel" if num_agents > 1 else "sequential", max(1, min(num_agents, 4)))
+            return ("sequential", 1)
 
     def hold_council_debate_structured(
         self,
@@ -591,7 +628,7 @@ class AgentCouncil:
             selected_agents = dict(self.agents)
 
         native_mode = use_native_core or (get_active_model() == "jarviscore")
-        exec_mode, worker_cap = self._determine_execution_mode(len(selected_agents))
+        exec_mode, worker_cap = self._determine_execution_mode(len(selected_agents), native_mode=native_mode)
         model_allocation = "native_checkpoints" if native_mode else "shared_base_model"
 
         logger.info(

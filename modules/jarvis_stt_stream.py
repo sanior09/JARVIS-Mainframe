@@ -8,8 +8,12 @@ import threading
 import time
 import logging
 from dotenv import load_dotenv
-from deepgram import DeepgramClient
-from deepgram.core.events import EventType
+try:
+    from deepgram import DeepgramClient
+    from deepgram.core.events import EventType
+except Exception:
+    DeepgramClient = None  # type: ignore
+    EventType = None  # type: ignore
 
 try:
     import sounddevice as sd
@@ -38,6 +42,10 @@ class StreamingSTTEngine:
             logger.error("DEEPGRAM_API_KEY not found in .env! กรุณาใส่ API Key")
             return
             
+        if DeepgramClient is None:
+            logger.warning("Deepgram SDK incompatible/unavailable — StreamingSTT disabled.")
+            self.deepgram = None
+            return
         self.deepgram = DeepgramClient(api_key=self.api_key)
         self.on_partial = on_partial  # Callback เมื่อได้คำที่กำลังพูด (ทีละคำ)
         self.on_final = on_final      # Callback เมื่อพูดจบประโยค (มีช่องว่างเสียง)

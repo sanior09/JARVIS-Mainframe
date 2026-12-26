@@ -7423,7 +7423,7 @@ def generate_image_operation(prompt: str) -> str:
         
         logger.debug(f"[Image Generation] Downloading from {url}")
         req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req) as response, open(filepath, 'wb') as out_file:  # nosec B310
+        with urllib.request.urlopen(req, timeout=20) as response, open(filepath, 'wb') as out_file:  # nosec B310
             data = response.read()
             out_file.write(data)
             
@@ -7468,7 +7468,10 @@ def generate_image_operation(prompt: str) -> str:
         
     except (requests.exceptions.RequestException, ConnectionError, OSError) as e:
         logger.error(f"[Image Generation Error]: {e}")
-        return f"เกิดข้อผิดพลาดในการสร้างรูปภาพครับ: {e}"
+        return (
+            f"ไม่สามารถสร้างรูปภาพได้ชั่วคราวเนื่องจากบริการสร้างภาพภายนอกไม่พร้อมใช้งาน ({e}) "
+            "กรุณาแจ้งเจ้านายตรงๆ ตามนี้และห้ามเรียกเครื่องมือ generate_image ซ้ำในรอบนี้ครับ"
+        )
 
 def compile_and_dispatch_os_payload_operation(user_instruction: str) -> str:
     """[CONDITIONAL AGENTIC PLANNER] แปลงเจตนาภาษามนุษย์ให้กลายเป็นสคริปต์มีเงื่อนไข พร้อมระบบ Screen-Aware Autonomous Workflow"""
@@ -9590,6 +9593,35 @@ def handle_chat_logic(data: dict) -> "Response":
     )
     if _is_image_gen_intent:
         spell_msg = ""
+
+    # Honest real-process check for Discord bot status (prevents LLM guessing/hallucination)
+    if any(k in spell_msg for k in ["สถานะบอทดิสคอร์ด", "เช็คบอทดิสคอร์ด", "บอทดิสคอร์ดออนไลน์", "discord bot status", "check discord bot"]):
+        bot_pids = []
+        extra_kw = [x.strip().lower() for x in os.getenv("JARVIS_DISCORD_PROC_KEYWORDS", "").split(",") if x.strip()]
+        proc_keywords = tuple(dict.fromkeys(["discord_bot", "discord.py", "bot.py"] + extra_kw))
+        try:
+            for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+                pname = str(proc.info.get("name") or "").lower()
+                if "python" not in pname:
+                    continue
+                cmd = " ".join(str(x) for x in (proc.info.get("cmdline") or [])).lower()
+                if any(tok in cmd for tok in proc_keywords):
+                    bot_pids.append(proc.info["pid"])
+        except Exception:
+            pass
+        adapter_online = bool(globals().get("sys_discord_adapter") or "discord" in str(globals().get("LOADED_MODULES", "")).lower())
+        if bot_pids:
+            reply_txt = f"ตรวจพบโปรเซสบอท Discord ภายนอกกำลังทำงานอยู่จริงครับ (PID: {', '.join(map(str, bot_pids))})"
+        else:
+            reply_txt = "ตรวจสอบโปรเซสจริงบนเครื่องแล้ว: ยังไม่พบโปรเซสบอท Discord ภายนอกกำลังรันอยู่ในขณะนี้ครับ"
+        if adapter_online:
+            reply_txt += " (ส่วนตัวเชื่อม Discord REST Adapter ภายใน J.A.R.V.I.S. เปิดอยู่ครับ)"
+        return jsonify({
+            "response": reply_txt,
+            "tts_text": reply_txt,
+            "standby": IS_STANDBY,
+            "thinking_delay": 0,
+        })
     if spell_msg in ["ลูมอส", "lumos"]:
         control_light(entity_id=[HA_LIGHT_1, HA_LIGHT_2], action="on", brightness=255, kelvin=4500)
         return jsonify({
@@ -12855,7 +12887,9 @@ if __name__ == "__main__":
             if hasattr(holographic_engine, "start_tracking"):
                 loop.create_task(holographic_engine.start_tracking())
             elif hasattr(holographic_engine, "start_background_task"):
-                holographic_engine.start_background_task()
+                async def _launch_hologram_bg():
+                    holographic_engine.start_background_task()
+                loop.create_task(_launch_hologram_bg())
         except Exception as e:
             logger.error(f"Failed to start HolographicGestureManager: {e}")
         

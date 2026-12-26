@@ -563,13 +563,31 @@ def call_gemini_fallback(
             if gemini_tools:
                 config.tools = gemini_tools
                 
-            future = executor.submit(
-                client.models.generate_content,
-                model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
-                contents=gemini_contents,
-                config=config
-            )
-            response = future.result(timeout=25)
+            _gem_primary = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            _gem_candidates = list(dict.fromkeys([
+                _gem_primary,
+                "gemini-2.5-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-flash-lite",
+            ]))
+            response = None
+            _last_gem_err = None
+            for _gm in _gem_candidates:
+                try:
+                    future = executor.submit(
+                        client.models.generate_content,
+                        model=_gm,
+                        contents=gemini_contents,
+                        config=config
+                    )
+                    response = future.result(timeout=20)
+                    if response is not None:
+                        break
+                except Exception as _ge:
+                    _last_gem_err = _ge
+                    logger.warning(f"[GEMINI RETRY] {_gm} failed ({type(_ge).__name__}: {_ge}). Trying next...")
+            if response is None and _last_gem_err is not None:
+                raise _last_gem_err
             
             ans_text = response.text if getattr(response, "text", None) else ""
             
@@ -885,16 +903,35 @@ def call_nachapol_core(
 
             # ----------------------------------------------------
             # J.A.R.V.I.S. Internal Subsystem: STT Ear-Cleaner
+            # Skip internal/Council/context prompts to stop burning Groq TPM quota (429)!
             # ----------------------------------------------------
-            try:
-                from jarvis_core.stt_cleaner import stt_cleaner
-                cleaned_text = stt_cleaner.clean_transcript(user_text)
-                if cleaned_text != user_text:
-                    user_text = cleaned_text
-                    if isinstance(user_content, str):
-                        messages[-1]["content"] = user_text
-            except ImportError:
-                pass
+            _skip_stt_cleaner = (
+                len(user_text) > 180
+                or "\n" in user_text
+                or any(
+                    mk in user_text
+                    for mk in (
+                        "โจทย์ที่ต้องวางแผน:",
+                        "บริบทความจำจากแชทนี้ก่อนหน้า",
+                        "โหมดสนทนาธรรมชาติ:",
+                        "โหมดคุยเสียงสด:",
+                        "Data Critic Node",
+                        "Self-Reflection",
+                        "Context:",
+                        "วิเคราะห์สถานะและดำเนินการ",
+                    )
+                )
+            )
+            if not _skip_stt_cleaner:
+                try:
+                    from jarvis_core.stt_cleaner import stt_cleaner
+                    cleaned_text = stt_cleaner.clean_transcript(user_text)
+                    if cleaned_text != user_text:
+                        user_text = cleaned_text
+                        if isinstance(user_content, str):
+                            messages[-1]["content"] = user_text
+                except ImportError:
+                    pass
             # ----------------------------------------------------
 
             actual_query = (
@@ -987,7 +1024,7 @@ def call_nachapol_core(
 
             # 1. เช็คสถานะโมเดลปัจจุบัน
             if any(k in query_lower for k in ["ใช้โมเดลอะไร", "โมเดลอะไรอยู่", "สถานะโมเดล", "โมเดลปัจจุบัน", "เช็คโมเดล", "what model", "which model"]):
-                gemini_display = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+                gemini_display = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
                 groq_display = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").split("/")[-1]
                 engine_name = {
                     "groq": f"Groq Cloud ({groq_display})",
@@ -1007,7 +1044,7 @@ def call_nachapol_core(
             
             if is_gemini_target and is_switch_action:
                 set_active_model("gemini")
-                gemini_display = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
+                gemini_display = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
                 return {"content": f"ระบบสลับไปใช้ Google Gemini ({gemini_display}) เป็นแกนประมวลผลหลักเรียบร้อยแล้วครับเจ้านาย", "tool_calls": []}
 
             # 3. สลับไป Groq / GPT 120B
@@ -1058,7 +1095,7 @@ def call_nachapol_core(
                 groq_display = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").split("/")[-1]
                 engine_display = {
                     "groq": f"Groq Cloud ({groq_display})",
-                    "gemini": f"Google Gemini ({os.getenv('GEMINI_MODEL', 'gemini-3.6-flash')})",
+                    "gemini": f"Google Gemini ({os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')})",
                     "ollama": "Local AI (Ollama)"
                 }.get(new_eng, new_eng)
                 return {"content": f"รับทราบครับ สลับแกนประมวลผลไปเป็น {engine_display} เรียบร้อยแล้วครับเจ้านาย (โดยมี JarvisCore ทำหน้าที่เป็นจิตใต้สำนึกควบคุมอยู่เบื้องหลัง)", "tool_calls": []}
