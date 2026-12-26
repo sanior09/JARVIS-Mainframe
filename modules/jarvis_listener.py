@@ -23,7 +23,7 @@ if not logger.handlers:
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 JARVIS_URL = os.getenv("JARVIS_URL", "http://127.0.0.1:5050")
-GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "llama-3.1-8b-instant")
+GROQ_FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b")
 
 def classify_utterance(text: str):
     """

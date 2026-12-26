@@ -2486,7 +2486,7 @@ Examples:
 Sentence: "{text}"
 Reply only with YES or NO."""
             response = await client.chat.completions.create(
-                model="llama-3.1-8b-instant",
+                model=os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b"),
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.0,
                 max_tokens=5

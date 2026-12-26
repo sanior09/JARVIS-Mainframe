@@ -190,7 +190,8 @@ def clean_thai_search_query(query: str, search_type: str = "general") -> str:
                 q = new_q
                 changed = True
                 
-    is_chord = any(k in q.lower() for k in ["คอร์ด", "chord", "แท็บ", "tab", "ตารางคอร์ด"]) or search_type == "chord"
+    q_no_discord = re.sub(r'(?:ดิสคอร์ด|เรคคอร์ด|เร็กคอร์ด|discord|record)', '', q.lower())
+    is_chord = any(k in q_no_discord for k in ["คอร์ด", "chord", "แท็บ", "tab", "ตารางคอร์ด"]) or search_type == "chord"
     
     if is_chord:
         prefix = r'^(?:ช่วย)?(?:ขอ|หา|ดู|อยากได้|ส่ง|ค้นหา|เสิร์ช)?\s*(?:รูปภาพ|รูป|ภาพ|ตาราง)?\s*(?:คอร์ดเพลง|คอร์ด|แท็บเพลง|แท็บกีตาร์|แท็บ)\s*(?:ของ)?\s*(?:เพลง)?\s*'

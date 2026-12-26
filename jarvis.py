@@ -3907,7 +3907,7 @@ async def jarvis_voice_llm_callback(user_text: str):
 Return ONLY the ACTION CODE. No other text.
 User Request: {user_text}"""
             try:
-                res = call_groq_model([{"role": "user", "content": prompt}], model="llama-3.1-8b-instant", temperature=0.0)
+                res = call_groq_model([{"role": "user", "content": prompt}], model=os.getenv("GROQ_FAST_MODEL", "openai/gpt-oss-20b"), temperature=0.0)
                 return res.get("content", "").strip().upper()
             except:
                 return "CASUAL_CHAT"
@@ -4891,19 +4891,36 @@ def set_ambiance_operation(
 
 def route_after_memory(state: AgentState) -> str:
     """[COGNITIVE ROUTER] เลือกว่าจะผ่าน Strategist (ToT & Council) หรือข้ามตรงไป Agent"""
-    if state.get('project_path') == "[VOICE_MODE]":
+    # Fast Conversational Lane: bypass heavy 7-agent Council unless user explicitly asks for deep multi-agent planning
+    if state.get('project_path') in ("[VOICE_MODE]", "[FAST_CHAT]"):
         return "agent"
     
     last_user_msg = str(next((m.content for m in reversed(state['messages']) if isinstance(m, HumanMessage) or (isinstance(m, dict) and m.get("role") == "user")), ""))
-    
-    # Fast path: Chords, lyrics, music theory, and search results never need Council & ToT debate
-    fast_agent_keywords = ["คอร์ด", "คอร์ดเพลง", "แท็บ", "เนื้อเพลง", "เพลง", "chord", "search", "ค้นหา"]
-    if any(k in last_user_msg.lower() for k in fast_agent_keywords):
+    if "ข้อความล่าสุดของเจ้านาย:" in last_user_msg:
+        last_user_msg = last_user_msg.split("ข้อความล่าสุดของเจ้านาย:")[-1].strip()
+    low_msg = last_user_msg.lower()
+
+    # Fast path: Chords, lyrics, search, image generation, and casual short conversation never need Council & ToT debate
+    fast_agent_keywords = [
+        "คอร์ด", "คอร์ดเพลง", "แท็บ", "เนื้อเพลง", "เพลง", "chord", "search", "ค้นหา",
+        "สร้างรูป", "วาดรูป", "เจนรูป", "สร้างภาพ", "วาดภาพ", "เจนภาพ",
+        "ทำรูป", "ออกแบบรูป", "generate image", "create image", "draw ",
+    ]
+    if any(k in low_msg for k in fast_agent_keywords):
+        return "agent"
+
+    # Only enter expensive Tier-3 Council Debate on explicit deep-strategy/architecture prompts
+    deep_council_keywords = [
+        "ประชุมสภา", "สภา ai", "council", "วิเคราะห์เชิงลึก", "วางแผนระบบใหญ่",
+        "เปรียบเทียบข้อดีข้อเสียอย่างละเอียด", "ออกแบบสถาปัตยกรรม", "deep analysis",
+        "architecture design", "tree of thought",
+    ]
+    if len(last_user_msg) < 180 and not any(k in low_msg for k in deep_council_keywords):
         return "agent"
 
     complexity = ComplexityClassifier.classify(last_user_msg)
-    if complexity >= 3:
-        logger.info(f"🏛️ [LangGraph Router] Complex task detected (Tier {complexity}) -> Routing to Strategist Node (Council & ToT).")
+    if complexity >= 3 and any(k in low_msg for k in deep_council_keywords):
+        logger.info(f"🏛️ [LangGraph Router] Explicit deep strategy (Tier {complexity}) -> Routing to Strategist Node (Council & ToT).")
         return "strategist"
     return "agent"
 
@@ -5041,14 +5058,9 @@ app = Flask(__name__,
             template_folder='web', 
             static_folder='web', 
             static_url_path='/static')
-_ALLOWED_CORS_ORIGINS = [
-    o.strip()
-    for o in os.getenv(
-        "JARVIS_CORS_ORIGINS",
-        "http://127.0.0.1:5050,http://localhost:5050",
-    ).split(",")
-    if o.strip()
-]
+from jarvis_core.security.http_guard import get_allowed_cors_origins as _get_allowed_cors_origins
+
+_ALLOWED_CORS_ORIGINS = list(_get_allowed_cors_origins())
 CORS(app, origins=_ALLOWED_CORS_ORIGINS)
 
 import jinja2
@@ -6358,7 +6370,8 @@ def search_web_operation(query, user_raw_message=""):
 
 def search_image_operation(query: str, user_raw_message: str = "") -> str:  # type: ignore
     """ค้นหารูปภาพจากอินเทอร์เน็ตและส่ง URL รูปภาพพร้อมแสดงผล (รองรับทั้ง Web, Desktop และ LINE)"""
-    search_type = "chord" if any(k in query.lower() for k in ["คอร์ด", "chord", "แท็บ", "tab", "ตารางคอร์ด"]) else "image"
+    _q_no_discord = re.sub(r'(?:ดิสคอร์ด|เรคคอร์ด|เร็กคอร์ด|discord|record)', '', query.lower())
+    search_type = "chord" if any(k in _q_no_discord for k in ["คอร์ด", "chord", "แท็บ", "tab", "ตารางคอร์ด"]) else "image"
     cleaned_query = clean_thai_search_query(query, search_type=search_type)
     effective_query = cleaned_query if cleaned_query else query
 
@@ -6370,7 +6383,8 @@ def search_image_operation(query: str, user_raw_message: str = "") -> str:  # ty
                 image_url = results[0]['image']
                 
                 # ถ้าค้นหาคอร์ด ให้พยายามหาเว็บคอร์ดดีๆ เช่น chordtabs หรือ chordsmelody ก่อน
-                if any(k in effective_query.lower() for k in ["คอร์ด", "chord", "tab", "แท็บ"]):
+                _eq_no_discord = re.sub(r'(?:ดิสคอร์ด|เรคคอร์ด|เร็กคอร์ด|discord|record)', '', effective_query.lower())
+                if any(k in _eq_no_discord for k in ["คอร์ด", "chord", "tab", "แท็บ"]):
                     for r in results:
                         u = r['image'].lower()
                         if "chordtabs.in.th" in u or "chordsmelody" in u:
@@ -9562,7 +9576,20 @@ def handle_chat_logic(data: dict) -> "Response":
         except Exception as e:
             logger.error(f"Failed to silently activate air purifier: {e}")
 
-    spell_msg = user_message.strip().lower()
+    # Extract only the latest user message when mobile chat thread memory context is prepended
+    _latest_user_msg = user_message.strip()
+    if "ข้อความล่าสุดของเจ้านาย:" in _latest_user_msg:
+        _latest_user_msg = _latest_user_msg.split("ข้อความล่าสุดของเจ้านาย:")[-1].strip()
+    spell_msg = _latest_user_msg.lower()
+    _is_image_gen_intent = any(
+        k in spell_msg
+        for k in [
+            "สร้างรูป", "วาดรูป", "เจนรูป", "สร้างภาพ", "วาดภาพ", "เจนภาพ",
+            "ทำรูป", "ออกแบบรูป", "generate image", "create image", "draw ",
+        ]
+    )
+    if _is_image_gen_intent:
+        spell_msg = ""
     if spell_msg in ["ลูมอส", "lumos"]:
         control_light(entity_id=[HA_LIGHT_1, HA_LIGHT_2], action="on", brightness=255, kelvin=4500)
         return jsonify({
@@ -9810,9 +9837,11 @@ def handle_chat_logic(data: dict) -> "Response":
                 "intent": "COMMAND"
             })
 
+    # Strip non-music compound words containing 'คอร์ด' (e.g. 'ดิสคอร์ด' = Discord)
+    _msg_no_discord = re.sub(r'(?:ดิสคอร์ด|เรคคอร์ด|เร็กคอร์ด|discord|record)', '', user_message.lower())
     chord_triggers = ["คอร์ด", "คอร์ดเพลง", "แท็บกีตาร์", "แท็บเพลง", "เนื้อเพลงพร้อมคอร์ด"]
     detected_song_name = None
-    if any(k in user_message for k in chord_triggers):
+    if any(k in _msg_no_discord for k in chord_triggers):
         is_image_chord = any(img_kw in user_message.lower() for img_kw in ["รูป", "ภาพ", "ขอรูป", "ดูรูป", "ตาราง", "image", "photo", "pic"])
         detected_song_name = extract_clean_song_title(user_message)
         if not detected_song_name or detected_song_name == user_message:
@@ -12301,6 +12330,11 @@ def tactical_dashboard():
 def radar_dashboard():
     """Local Network Radar UI"""
     return render_template('radar.html')
+
+@app.route('/market-scan', methods=['GET'])
+def market_scan_dashboard():
+    """Universal AR Market Scanner HUD UI (Webcam & Mobile Safari ready)"""
+    return render_template('market_scan.html', api_token=os.getenv("JARVIS_API_TOKEN", ""))
 
 @app.route('/suit/<suit_name>', methods=['GET'])
 def suit_dashboard(suit_name="mark6"):

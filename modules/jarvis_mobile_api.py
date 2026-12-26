@@ -489,7 +489,16 @@ def api_call_turn():
         handle_chat_logic = get_service_registry().get("handle_chat_logic")
         if not callable(handle_chat_logic):
             raise RuntimeError("handle_chat_logic not registered in ServiceRegistry")
-        raw_res = handle_chat_logic({"message": text_input})
+        # Use fast voice style + remember live call context cleanly
+        voice_thread_id = "live_voice_session"
+        voice_prompt = _build_thread_context_prompt(
+            voice_thread_id,
+            text_input,
+            max_messages=10,
+            max_chars=2400,
+            for_voice=True,
+        )
+        raw_res = handle_chat_logic({"message": voice_prompt, "channel": "mobile", "voice_mode": True})
         if hasattr(raw_res, "get_json"):
             res_data = raw_res.get_json() or {}
         elif isinstance(raw_res, tuple) and hasattr(raw_res[0], "get_json"):
@@ -499,7 +508,10 @@ def api_call_turn():
         else:
             res_data = {}
 
-        reply = res_data.get("response") or res_data.get("reply") or res_data.get("message") or "รับทราบครับท่าน"
+        raw_reply = res_data.get("response") or res_data.get("reply") or res_data.get("message") or "ครับท่าน"
+        reply = _polish_conversational_reply(raw_reply, for_voice=True)
+        _append_chat_message(voice_thread_id, "user", text_input)
+        _append_chat_message(voice_thread_id, "assistant", reply)
         _remember_bot_reply(reply)
         audio_url = _generate_tts_audio(reply)
         duration = _estimate_tts_duration(reply)
@@ -532,16 +544,340 @@ def api_call_turn():
 # ---------------------------------------------------------------------------
 # Standard Mobile Chat / Vision API Endpoint
 # ---------------------------------------------------------------------------
+_ROBOTIC_CLOSING_PATTERNS = [
+    r"(?:\n+|\s+)(?:หาก|ถ้า)ต้องการ(?:แก้ไข|ปรับแสง|เพิ่มรายละเอียด|สร้างภาพใหม่|ให้ช่วย|ข้อมูล|อะไร)?[^\n]{0,80}(?:แจ้งได้เลย|บอกได้เลย|บอกผมได้เลย|สั่งได้เลย)[^\n]*$",
+    r"(?:\n+|\s+)(?:มีอะไรให้ผมช่วยเพิ่มเติมไหม|ยินดีให้บริการครับ|พร้อมช่วยเหลือเสมอครับ)[^\n]*$",
+    r"(?:\n+|\s+)หากมีคำถามเพิ่มเติม[^\n]*$",
+]
+
+_NATURAL_STYLE_DIRECTIVE = (
+    "[โหมดสนทนาธรรมชาติ: ตอบแบบ J.A.R.V.I.S. ที่คุยคล่อง สุขุม มีไหวพริบ กระชับ ตรงประเด็น "
+    "ห้ามใช้ประโยคปิดท้ายซ้ำซากอย่าง 'หากต้องการเพิ่มเติมแจ้งได้เลย' หรือ 'ยินดีช่วยเหลือ' "
+    "คุยต่อเนื่องเป็นธรรมชาติ ถ้ามีคำถามต่อยอดที่ช่วยได้จริงให้ถามสั้นๆ แค่ 1 ข้อ]"
+)
+
+_VOICE_STYLE_DIRECTIVE = (
+    "[โหมดคุยเสียงสด: ตอบสั้น 1-2 ประโยคแบบคนคุยโทรศัพท์จริง ภาษาพูดลื่นๆ ห้ามใช้ Markdown ** bullet หรืออีโมจิ "
+    "ห้ามพูดชื่อเครื่องมือ และห้ามใช้ประโยคปิดท้ายซ้ำซาก]"
+)
+
+
+def _polish_conversational_reply(text: str, for_voice: bool = False) -> str:
+    """
+    Removes robotic boilerplate closings and (for voice) strips Markdown so
+    replies feel natural, crisp, and humanlike while preserving <img> tags.
+    """
+    if not text or not isinstance(text, str):
+        return ""
+
+    # Preserve generated <img> tags intact
+    img_tags: List[str] = []
+    def _stash_img(m: re.Match) -> str:
+        img_tags.append(m.group(0))
+        return f" __JARVIS_IMG_{len(img_tags) - 1}__ "
+
+    out = re.sub(r"<img\s+[^>]*>", _stash_img, text.strip(), flags=re.IGNORECASE)
+
+    # Strip robotic closing fluff
+    for pat in _ROBOTIC_CLOSING_PATTERNS:
+        out = re.sub(pat, "", out, flags=re.IGNORECASE).strip()
+
+    if for_voice:
+        # Remove markdown artifacts and emoji clutter for natural TTS speech
+        out = re.sub(r"\*\*([^*]+)\*\*", r"\1", out)
+        out = re.sub(r"\*([^*]+)\*", r"\1", out)
+        out = re.sub(r"`([^`]+)`", r"\1", out)
+        out = re.sub(r"^#{1,6}\s*", "", out, flags=re.MULTILINE)
+        out = re.sub(r"^\s*[-•*]\s+", "", out, flags=re.MULTILINE)
+        out = re.sub(r"\s+", " ", out).strip()
+
+    for idx, tag in enumerate(img_tags):
+        out = out.replace(f"__JARVIS_IMG_{idx}__", f"\n{tag}").strip()
+    return out or text.strip()
+
+
+def _get_threads_db_path() -> str:
+    try:
+        from jarvis_core.database import JARVIS_DB_PATH
+        return JARVIS_DB_PATH
+    except Exception:
+        return os.path.join(BASE_DIR, "data", "jarvis.db")
+
+
+def _init_chat_threads_db(db_path: Optional[str] = None) -> str:
+    path = db_path or _get_threads_db_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    from jarvis_core.database import ThreadSafeDB
+    with ThreadSafeDB.connect(path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mobile_chat_threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mobile_chat_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                thread_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                has_image INTEGER DEFAULT 0,
+                has_file INTEGER DEFAULT 0,
+                created_at REAL NOT NULL,
+                FOREIGN KEY (thread_id) REFERENCES mobile_chat_threads(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_mobile_msgs_thread ON mobile_chat_messages(thread_id, id)"
+        )
+    return path
+
+
+def _make_thread_title(text: str) -> str:
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    cleaned = re.sub(r"<img[^>]*>", "", cleaned, flags=re.IGNORECASE).strip()
+    if not cleaned:
+        return "แชทใหม่"
+    return cleaned[:38] + ("…" if len(cleaned) > 38 else "")
+
+
+def _ensure_chat_thread(thread_id: Optional[str] = None, initial_title: str = "แชทใหม่", db_path: Optional[str] = None) -> str:
+    path = _init_chat_threads_db(db_path)
+    from jarvis_core.database import ThreadSafeDB
+    tid = (thread_id or "").strip() or f"chat_{uuid.uuid4().hex[:10]}"
+    now = time.time()
+    with ThreadSafeDB.connect(path) as conn:
+        row = conn.execute("SELECT id FROM mobile_chat_threads WHERE id = ?", (tid,)).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT INTO mobile_chat_threads (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (tid, _make_thread_title(initial_title), now, now),
+            )
+    return tid
+
+
+def _append_chat_message(
+    thread_id: str,
+    role: str,
+    content: str,
+    has_image: bool = False,
+    has_file: bool = False,
+    db_path: Optional[str] = None,
+) -> None:
+    path = _init_chat_threads_db(db_path)
+    from jarvis_core.database import ThreadSafeDB
+    now = time.time()
+    text_val = str(content or "").strip()
+    with ThreadSafeDB.connect(path) as conn:
+        row = conn.execute("SELECT title FROM mobile_chat_threads WHERE id = ?", (thread_id,)).fetchone()
+        if not row:
+            title = _make_thread_title(text_val) if role == "user" else "แชทใหม่"
+            conn.execute(
+                "INSERT INTO mobile_chat_threads (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (thread_id, title, now, now),
+            )
+        elif role == "user" and row[0] in ("แชทใหม่", "New Chat", ""):
+            conn.execute(
+                "UPDATE mobile_chat_threads SET title = ?, updated_at = ? WHERE id = ?",
+                (_make_thread_title(text_val), now, thread_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE mobile_chat_threads SET updated_at = ? WHERE id = ?",
+                (now, thread_id),
+            )
+        conn.execute(
+            """
+            INSERT INTO mobile_chat_messages (thread_id, role, content, has_image, has_file, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (thread_id, role, text_val, 1 if has_image else 0, 1 if has_file else 0, now),
+        )
+
+
+def _get_thread_messages(thread_id: str, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    path = _init_chat_threads_db(db_path)
+    from jarvis_core.database import ThreadSafeDB
+    with ThreadSafeDB.connect(path) as conn:
+        rows = conn.execute(
+            """
+            SELECT id, role, content, has_image, has_file, created_at
+            FROM mobile_chat_messages
+            WHERE thread_id = ?
+            ORDER BY id ASC
+            """,
+            (thread_id,),
+        ).fetchall()
+    return [
+        {
+            "id": r[0],
+            "sender": "user" if r[1] == "user" else "jarvis",
+            "role": r[1],
+            "text": r[2],
+            "has_image": bool(r[3]),
+            "has_file": bool(r[4]),
+            "created_at": r[5],
+        }
+        for r in rows
+    ]
+
+
+def _build_thread_context_prompt(
+    thread_id: str,
+    current_text: str,
+    max_messages: int = 24,
+    max_chars: int = 7000,
+    for_voice: bool = False,
+    db_path: Optional[str] = None,
+) -> str:
+    """
+    Prepends prior turns from the active chat thread + natural conversational
+    style directive so J.A.R.V.I.S. remembers everything and talks fluently.
+    """
+    directive = _VOICE_STYLE_DIRECTIVE if for_voice else _NATURAL_STYLE_DIRECTIVE
+    history = _get_thread_messages(thread_id, db_path=db_path)
+    if not history:
+        return f"{directive}\nข้อความล่าสุดของเจ้านาย: {current_text}"
+    recent = history[-max_messages:]
+    lines: List[str] = []
+    total = 0
+    for m in reversed(recent):
+        speaker = "เจ้านาย" if m["role"] == "user" else "J.A.R.V.I.S."
+        txt = re.sub(r"<img[^>]*>", "[รูปภาพที่สร้างแล้ว]", m["text"], flags=re.IGNORECASE).strip()
+        if len(txt) > 900:
+            txt = txt[:900] + "…"
+        line = f"{speaker}: {txt}"
+        if total + len(line) > max_chars and lines:
+            break
+        lines.append(line)
+        total += len(line)
+    lines.reverse()
+    context_block = "\n".join(lines)
+    return (
+        f"{directive}\n"
+        "[บริบทความจำจากแชทนี้ก่อนหน้า — ใช้ตอบต่อเนื่องให้สอดคล้องกับสิ่งที่คุยกันแล้วทั้งหมด]\n"
+        f"{context_block}\n"
+        "[สิ้นสุดบริบทก่อนหน้า]\n\n"
+        f"ข้อความล่าสุดของเจ้านาย: {current_text}"
+    )
+
+
+@mobile_bp.route("/api/mobile/threads", methods=["GET"])
+def mobile_list_threads():
+    """ดึงรายการประวัติแชททั้งหมดแบบเรียงจากล่าสุด"""
+    try:
+        path = _init_chat_threads_db()
+        from jarvis_core.database import ThreadSafeDB
+        with ThreadSafeDB.connect(path) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    t.id,
+                    t.title,
+                    t.created_at,
+                    t.updated_at,
+                    COUNT(m.id) AS msg_count,
+                    (SELECT content FROM mobile_chat_messages lm WHERE lm.thread_id = t.id ORDER BY lm.id DESC LIMIT 1) AS last_msg
+                FROM mobile_chat_threads t
+                LEFT JOIN mobile_chat_messages m ON m.thread_id = t.id
+                GROUP BY t.id
+                ORDER BY t.updated_at DESC
+                LIMIT 100
+                """
+            ).fetchall()
+        threads = [
+            {
+                "id": r[0],
+                "title": r[1],
+                "created_at": r[2],
+                "updated_at": r[3],
+                "message_count": r[4] or 0,
+                "preview": re.sub(r"<img[^>]*>", "[รูปภาพ]", (r[5] or ""), flags=re.IGNORECASE).strip()[:72],
+            }
+            for r in rows
+        ]
+        return jsonify({"status": "success", "threads": threads})
+    except Exception as e:
+        logger.error(f"List threads failed: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@mobile_bp.route("/api/mobile/threads", methods=["POST"])
+def mobile_create_thread():
+    """สร้างห้องแชทใหม่"""
+    try:
+        data = request.get_json(silent=True) or {}
+        title = (data.get("title") or "แชทใหม่").strip()
+        tid = _ensure_chat_thread(initial_title=title)
+        return jsonify({"status": "success", "thread": {"id": tid, "title": _make_thread_title(title), "message_count": 0, "preview": ""}})
+    except Exception as e:
+        logger.error(f"Create thread failed: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@mobile_bp.route("/api/mobile/threads/<thread_id>", methods=["GET"])
+def mobile_get_thread(thread_id: str):
+    """ดึงประวัติข้อความทั้งหมดในห้องแชทที่เลือก"""
+    try:
+        path = _init_chat_threads_db()
+        from jarvis_core.database import ThreadSafeDB
+        with ThreadSafeDB.connect(path) as conn:
+            trow = conn.execute(
+                "SELECT id, title, created_at, updated_at FROM mobile_chat_threads WHERE id = ?",
+                (thread_id,),
+            ).fetchone()
+        if not trow:
+            return jsonify({"status": "error", "message": "Thread not found"}), 404
+        messages = _get_thread_messages(thread_id)
+        return jsonify({
+            "status": "success",
+            "thread": {
+                "id": trow[0],
+                "title": trow[1],
+                "created_at": trow[2],
+                "updated_at": trow[3],
+            },
+            "messages": messages,
+        })
+    except Exception as e:
+        logger.error(f"Get thread failed: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@mobile_bp.route("/api/mobile/threads/<thread_id>", methods=["DELETE"])
+def mobile_delete_thread(thread_id: str):
+    """ลบห้องแชทและข้อความทั้งหมดในห้องนั้น"""
+    try:
+        path = _init_chat_threads_db()
+        from jarvis_core.database import ThreadSafeDB
+        with ThreadSafeDB.connect(path) as conn:
+            conn.execute("DELETE FROM mobile_chat_messages WHERE thread_id = ?", (thread_id,))
+            conn.execute("DELETE FROM mobile_chat_threads WHERE id = ?", (thread_id,))
+        return jsonify({"status": "success", "deleted_id": thread_id})
+    except Exception as e:
+        logger.error(f"Delete thread failed: {e}")
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
 @mobile_bp.route("/api/mobile/converse", methods=["POST"])
 def mobile_converse():
     """
-    รับคำสั่งจากมือถือ (Voice, Vision, Text)
-    รองรับพารามิเตอร์ speak เพื่อเลือกให้ส่งเสียงพูดกลับหรือไม่
+    รับคำสั่งจากมือถือ (Voice, Vision, Text) พร้อมระบบแยกห้องแชทและความจำต่อเนื่องทั้งแชท
+    รองรับพารามิเตอร์ speak และ thread_id
     """
     logger.info("Received request from Mobile App.")
     
     json_data = request.get_json(silent=True) or {}
     text_input = (request.form.get("text", "") or json_data.get("text", "")).strip()
+    incoming_thread_id = (request.form.get("thread_id", "") or json_data.get("thread_id", "")).strip()
     audio_file = request.files.get("audio")
     image_file = request.files.get("image")
 
@@ -588,6 +924,8 @@ def mobile_converse():
         logger.info(f"Saved vision image: {image_filename}")
         
         prompt = text_input or "เจ้านายส่งรูปภาพนี้มาจากสมาร์ตโฟน ช่วยตรวจสอบและวิเคราะห์รายละเอียดของภาพนี้ให้เจ้านายอย่างละเอียดครับ"
+        thread_id = _ensure_chat_thread(incoming_thread_id, initial_title=text_input or "วิเคราะห์รูปภาพ")
+        prompt_with_memory = _build_thread_context_prompt(thread_id, prompt)
         try:
             from jarvis_core.event_bus import get_service_registry
 
@@ -595,7 +933,7 @@ def mobile_converse():
             if not callable(handle_chat_logic):
                 raise RuntimeError("handle_chat_logic not registered in ServiceRegistry")
             payload = {
-                "message": prompt,
+                "message": prompt_with_memory,
                 "image": image_b64,
                 "channel": "mobile"
             }
@@ -609,9 +947,12 @@ def mobile_converse():
             else:
                 res_data = {}
             ai_response = res_data.get("response") or res_data.get("reply") or res_data.get("message") or "วิเคราะห์เสร็จสิ้นครับ"
+            _append_chat_message(thread_id, "user", text_input or "ส่งรูปภาพ", has_image=True)
+            _append_chat_message(thread_id, "assistant", ai_response)
             audio_url = _generate_tts_audio(ai_response) if should_speak else None
             return jsonify({
                 "status": "success",
+                "thread_id": thread_id,
                 "user_text": text_input or "ส่งรูปภาพ",
                 "reply": ai_response,
                 "audio_url": audio_url,
@@ -662,7 +1003,11 @@ def mobile_converse():
         if not callable(handle_chat_logic):
             raise RuntimeError("handle_chat_logic not registered in ServiceRegistry")
 
-        raw_res = handle_chat_logic({"message": text_input, "channel": "mobile"})
+        thread_id = _ensure_chat_thread(incoming_thread_id, initial_title=text_input)
+        prompt_with_memory = _build_thread_context_prompt(thread_id, text_input, for_voice=bool(should_speak))
+        req_started_at = time.time()
+
+        raw_res = handle_chat_logic({"message": prompt_with_memory, "channel": "mobile"})
         if hasattr(raw_res, "get_json"):
             res_data = raw_res.get_json() or {}
         elif isinstance(raw_res, tuple) and hasattr(raw_res[0], "get_json"):
@@ -672,15 +1017,43 @@ def mobile_converse():
         else:
             res_data = {}
 
-        ai_response = res_data.get("response") or res_data.get("reply") or res_data.get("message") or "รับทราบครับท่าน"
+        ai_response = _polish_conversational_reply(
+            res_data.get("response") or res_data.get("reply") or res_data.get("message") or "รับทราบครับท่าน",
+            for_voice=bool(should_speak),
+        )
+        generated_image_url = None
+        if not re.search(r"<img\s+|/temp_images/|/static/generated_images/", ai_response, flags=re.IGNORECASE):
+            temp_img_dir = os.path.join(BASE_DIR, "temp_images")
+            if os.path.isdir(temp_img_dir):
+                newest_name = None
+                newest_mtime = req_started_at - 1.5
+                for fname in os.listdir(temp_img_dir):
+                    if fname.startswith("gen_img_") and fname.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        fpath = os.path.join(temp_img_dir, fname)
+                        try:
+                            mt = os.path.getmtime(fpath)
+                            if mt >= newest_mtime:
+                                newest_mtime = mt
+                                newest_name = fname
+                        except OSError:
+                            continue
+                if newest_name:
+                    generated_image_url = f"/temp_images/{newest_name}"
+                    ai_response = f"{ai_response}\n<img src='{generated_image_url}'>"
+
+        _append_chat_message(thread_id, "user", text_input, has_image=bool(image_path), has_file=bool(doc_file))
+        _append_chat_message(thread_id, "assistant", ai_response)
         audio_url = _generate_tts_audio(ai_response) if should_speak else None
         
         return jsonify({
             "status": "success",
+            "thread_id": thread_id,
+            "thread_title": _make_thread_title(text_input),
             "user_text": text_input,
             "reply": ai_response,
+            "image_url": generated_image_url,
             "audio_url": audio_url,
-            "has_image": bool(image_path)
+            "has_image": bool(image_path or generated_image_url)
         })
         
     except Exception as e:

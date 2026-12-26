@@ -135,7 +135,7 @@ class DynamicCodeGenerator:
             logger.info(f"🔄 [CI/CD] Synthesis Attempt {attempt + 1}/{max_retries}")
             
             # Use Groq to generate code
-            response = call_groq_model(history, model="llama-3.3-70b-versatile")
+            response = call_groq_model(history, model=os.getenv("GROQ_DEFAULT_MODEL", "openai/gpt-oss-120b"))
             if "error_message" in response:
                 raise CodeGenerationError(f"LLM API Error: {response['error_message']}")
                 

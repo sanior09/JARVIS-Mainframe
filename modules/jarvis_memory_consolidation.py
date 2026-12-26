@@ -158,7 +158,7 @@ def _build_default_llm():
         if not api_key:
             return None
         return ChatGroq(
-            model_name=os.getenv("GROQ_DEFAULT_MODEL", "llama-3.3-70b-versatile"),
+            model_name=os.getenv("GROQ_DEFAULT_MODEL", "openai/gpt-oss-120b"),
             api_key=api_key,
             temperature=0.1
         )

@@ -73,7 +73,7 @@ class CuriosityEngine:
                 )
                 
             response = client.chat.completions.create(
-                model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
                 messages=[
                     {"role": "system", "content": "You only output the raw search query string. No quotes, no intro."},
                     {"role": "user", "content": prompt}
@@ -187,7 +187,7 @@ class KnowledgeSynthesizer:
                     "}"
                 )
                 response = client.chat.completions.create(
-                    model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+                    model=os.getenv("GROQ_MODEL", "openai/gpt-oss-120b"),
                     messages=[{"role": "user", "content": prompt}],
                     temperature=0.5,
                     response_format={"type": "json_object"}

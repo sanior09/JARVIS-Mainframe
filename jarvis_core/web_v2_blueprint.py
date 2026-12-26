@@ -312,6 +312,72 @@ def security_status():
     )
 
 
+@subsystems_v2_bp.route("/market_scan/wide", methods=["POST"])
+def market_scan_wide():
+    """Wide-angle multi-item scan returning circle boxes, per-item prices + CHECK THIS ONE pick."""
+    from jarvis_core.perception.market_scanner import scan_wide_tray
+
+    body = request.get_json(silent=True) or {}
+    img = body.get("image") or (body.get("images")[0] if isinstance(body.get("images"), list) and body.get("images") else "")
+    if not img:
+        return jsonify({"ok": False, "error": "image is required"}), 400
+    currency = str(body.get("currency", "THB")).strip().upper()
+    result = scan_wide_tray(image_b64=str(img), currency=currency)
+    return jsonify(result), (200 if result.get("ok") else 503)
+
+
+@subsystems_v2_bp.route("/market_scan/analyze", methods=["POST"])
+def market_scan_analyze():
+    """Universal multi-angle AR Market Scanner (Webcam & Mobile ready)."""
+    from jarvis_core.perception.market_scanner import scan_item
+
+    body = request.get_json(silent=True) or {}
+    images = body.get("images") or ([] if not body.get("image") else [body.get("image")])
+    if not isinstance(images, list) or not images:
+        return jsonify({"ok": False, "error": "images (list of base64 data URLs) is required"}), 400
+
+    asking_raw = body.get("asking_price")
+    asking_price = None
+    if asking_raw is not None and str(asking_raw).strip() != "":
+        try:
+            asking_price = float(str(asking_raw).replace(",", "").strip())
+        except ValueError:
+            return jsonify({"ok": False, "error": "asking_price must be numeric"}), 400
+
+    currency = str(body.get("currency", "THB")).strip().upper()
+    user_hint = str(body.get("hint", "")).strip()
+    angle_labels = body.get("angle_labels") if isinstance(body.get("angle_labels"), list) else None
+
+    result = scan_item(
+        images_b64=images,
+        asking_price=asking_price,
+        currency=currency,
+        user_hint=user_hint,
+        angle_labels=angle_labels,
+    )
+    return jsonify(result), (200 if result.get("ok") else 503)
+
+
+@subsystems_v2_bp.route("/market_scan/recalculate", methods=["POST"])
+def market_scan_recalculate():
+    """Instant local recalculation when user edits ASKING price (zero API tokens)."""
+    from jarvis_core.perception.market_scanner import evaluate_deal
+
+    body = request.get_json(silent=True) or {}
+    try:
+        asking = float(body["asking_price"]) if body.get("asking_price") not in (None, "") else None
+        lo = float(body["resale_low"]) if body.get("resale_low") not in (None, "") else None
+        hi = float(body["resale_high"]) if body.get("resale_high") not in (None, "") else None
+        orig = int(body["original_score"]) if body.get("original_score") not in (None, "") else None
+        cond = int(body["condition_score"]) if body.get("condition_score") not in (None, "") else None
+    except (ValueError, TypeError) as e:
+        return jsonify({"ok": False, "error": f"Invalid numeric field: {e}"}), 400
+
+    currency = str(body.get("currency", "THB")).strip().upper()
+    deal = evaluate_deal(asking, lo, hi, orig, cond, currency=currency)
+    return jsonify({"ok": True, "deal": deal})
+
+
 @subsystems_v2_bp.route("/vision/fast_qa", methods=["POST"])
 def vision_fast_qa():
     from jarvis_core.perception.fast_screen_qa import run_fast_screen_qa

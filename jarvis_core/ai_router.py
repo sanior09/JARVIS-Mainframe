@@ -299,7 +299,6 @@ def call_groq_model(
             "openai/gpt-oss-120b",
             "openai/gpt-oss-20b",
             os.getenv("GROQ_FAST_MODEL", "qwen/qwen3.8-27b"),
-            "llama-3.1-8b-instant",
         ]
         seen: set[str] = set()
         candidate_list = [
