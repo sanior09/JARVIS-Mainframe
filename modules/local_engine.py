@@ -71,7 +71,15 @@ DEFAULT_GEMINI_TTS_MODELS: Tuple[str, ...] = (
     "gemini-2.5-flash-preview-tts",
     "gemini-3.8-flash-tts",
 )
-DEFAULT_GEMINI_TTS_VOICE = "Charon"
+DEFAULT_GEMINI_LIVE_MODELS: Tuple[str, ...] = (
+    "gemini-3.1-flash-live-preview",
+    "gemini-3.8-live",
+)
+DEFAULT_GEMINI_TTS_VOICE = "Iapetus"
+DEFAULT_GEMINI_PITCH_FACTOR = 0.965
+DEFAULT_GEMINI_TONE_PROFILE = "movie_warm"
+DEFAULT_GEMINI_LIVE_TEMPERATURE = 0.45
+_GEMINI_LIVE_COOLDOWN_UNTIL: Dict[str, float] = {}
 
 _DUP_KHAP_THAN_RE = re.compile(r"ครับท่าน(?:\s*ครับท่าน|\s*ครับ)+")
 _DUP_KHAP_RE = re.compile(r"ครับ(?:\s*ครับ)+")
@@ -136,18 +144,23 @@ def gemini_audio_bytes_to_wav_bytes(raw_bytes: bytes, mime_type: str = "") -> by
 def shape_jarvis_vocal_tone_wav_bytes(
     wav_bytes: bytes,
     pitch_factor: Optional[float] = None,
-    deboom_strength: float = 0.44,
-    presence_boost: float = 0.24,
-    hud_ambience: float = 0.055,
+    deboom_strength: float = 0.14,
+    presence_boost: float = 0.0,
+    hud_ambience: float = 0.03,
+    tone_profile: Optional[str] = None,
 ) -> bytes:
     """
-    [J.A.R.V.I.S. ACOUSTIC TONE SHAPER — Pure NumPy DSP]
-    ปรับโทนเสียงของโมเดล Charon (ที่เดิมทุ้มลึกมาก) ให้มีความคมชัด สุขุม และโปร่งขึ้นสไตล์ J.A.R.V.I.S.
-    โดยไม่ต้องเปลี่ยนโมเดลเสียง:
-      1. Pitch & Cadence Lift (+4.2% / ~+0.7 semitones): ยกระดับเสียงจากเบสทุ้มลึกขึ้นมาเป็นโทนสุภาพบุรุษที่กระชับขึ้น
-      2. Chest De-Booming Filter (~140Hz High-Pass Shelf): ลดเสียงก้องทุ้มในลำคอ (Mud/Boominess) ให้เสียงใสสะอาด
-      3. Presence & Articulation Boost (2.5–6kHz High-Shelf): เพิ่มความคมชัดของพยัญชนะและปลายเสียง
-      4. Subtle Stark HUD Micro-Resonance (6.5ms early reflection 5.5%): เพิ่มมิติเสียงผ่านระบบ HUD บางๆ
+    [J.A.R.V.I.S. ACOUSTIC TONE SHAPER — Pure NumPy DSP (`movie_warm` profile)]
+    ปรับโทนเสียงของโมเดล Iapetus ให้ตรงโปรไฟล์ต้นแบบพากย์ไทย (F0 ≈ 139.9–148.1 Hz, Spectral Centroid ≈ 545–579 Hz)
+    อุ่นนุ่ม ไม่แหลมช่วงคำลงท้าย "ครับท่าน" และไม่ใส่ shimmer/flange จนเป็นหุ่นยนต์:
+      1. Warm Pitch Calibration (`pitch_factor=0.965` / -3.5%): โทนสุขุมนุ่มใกล้ ~140–142 Hz
+      2. Gentle Chest De-Booming (`deboom_strength=0.14`): ลดจาก 0.44 เพื่อรักษาความอุ่นช่วงเสียงอก
+      3. High-Diff Presence Boost (`presence_boost=0.0`): ปิดเพื่อไม่ให้ปลายเสียงแหลม
+      4. FFT Warm EQ + De-Esser + Silky Top Roll-off (`movie_warm`):
+         - Warm chest (+14% @ 210 Hz, σ=95 Hz)
+         - De-esser (-28% @ 3.8 kHz, σ=1.5 kHz)
+         - Silky top roll-off (>4.5 kHz, floor 0.65)
+      5. Studio Micro Early Reflection (`hud_ambience=0.03` @ 6.5 ms)
     """
     if not wav_bytes or wav_bytes[:4] != b"RIFF":
         return wav_bytes
@@ -174,14 +187,20 @@ def shape_jarvis_vocal_tone_wav_bytes(
         if arr.size < 200:
             return wav_bytes
 
-        # 1. Subtle Pitch & Cadence Lift (default 1.042 = +4.2%)
+        profile = (
+            tone_profile
+            if tone_profile is not None
+            else (os.getenv("JARVIS_GEMINI_TONE_PROFILE", DEFAULT_GEMINI_TONE_PROFILE) or DEFAULT_GEMINI_TONE_PROFILE)
+        ).strip().lower()
+
+        # 1. Warm Pitch & Cadence Tuning (default 0.965 = -3.5%)
         pf = pitch_factor
         if pf is None:
             try:
-                pf = float(os.getenv("JARVIS_GEMINI_PITCH_FACTOR", "1.042"))
+                pf = float(os.getenv("JARVIS_GEMINI_PITCH_FACTOR", str(DEFAULT_GEMINI_PITCH_FACTOR)))
             except ValueError:
-                pf = 1.042
-        pf = max(0.92, min(1.15, pf))
+                pf = DEFAULT_GEMINI_PITCH_FACTOR
+        pf = max(0.88, min(1.15, pf))
 
         if abs(pf - 1.0) > 1e-3:
             src_len = arr.size
@@ -192,28 +211,42 @@ def shape_jarvis_vocal_tone_wav_bytes(
         else:
             sig = arr
 
-        # 2. Chest De-Booming Filter: subtract smoothed low-bass envelope (~140 Hz moving window)
+        # 2. Gentle Chest De-Booming Filter (0.14 keeps chest warmth intact)
         win = max(3, int(round(sr / 180.0)))
         if sig.size > win * 2 and deboom_strength > 0:
             kernel = np.ones(win, dtype=np.float32) / float(win)
             low_bass = np.convolve(sig, kernel, mode="same")
             sig = sig - (deboom_strength * low_bass)
 
-        # 3. High-Mid Presence & Clarity Boost (first-difference high-shelf)
+        # 3. Optional high-diff presence boost (0.0 by default in movie_warm)
         if presence_boost > 0 and sig.size > 4:
             high_diff = np.empty_like(sig)
             high_diff[0] = 0.0
             high_diff[1:] = sig[1:] - sig[:-1]
             sig = sig + (presence_boost * high_diff)
 
-        # 4. Subtle Stark HUD Micro-Resonance (6.5 ms short early reflection)
+        # 4. FFT Warm EQ + De-Esser + Silky Top Roll-off (movie_warm)
+        if profile == "movie_warm" and sig.size >= 64:
+            spec = np.fft.rfft(sig)
+            freqs = np.fft.rfftfreq(sig.size, d=1.0 / float(sr))
+            warm_chest = 1.0 + 0.14 * np.exp(-0.5 * ((freqs - 210.0) / 95.0) ** 2)
+            de_esser = 1.0 - 0.28 * np.exp(-0.5 * ((freqs - 3800.0) / 1500.0) ** 2)
+            silky_rolloff = np.clip(
+                1.0 - 0.26 * np.clip((freqs - 4500.0) / 4500.0, 0.0, 1.0),
+                0.65,
+                1.0,
+            )
+            eq_gain = warm_chest * de_esser * silky_rolloff
+            sig = np.fft.irfft(spec * eq_gain, n=sig.size).astype(np.float32)
+
+        # 5. Subtle Studio Early Reflection (6.5 ms @ 3%)
         delay_samples = max(1, int(round(sr * 0.0065)))
         if hud_ambience > 0 and sig.size > delay_samples + 10:
             delayed = np.zeros_like(sig)
             delayed[delay_samples:] = sig[:-delay_samples]
             sig = (1.0 - hud_ambience * 0.4) * sig + (hud_ambience * delayed)
 
-        # 5. Gentle Peak Guard / Soft Limiter
+        # 6. Gentle Peak Guard / Soft Limiter
         peak = float(np.max(np.abs(sig))) if sig.size else 0.0
         if peak > 30500.0:
             sig = sig * (30500.0 / peak)
@@ -924,7 +957,7 @@ class TTSModule:
             pitch: ระดับความทุ้ม/แหลมสำหรับ edge-tts เช่น "-5Hz", "+5Hz"
             volume: ระดับเสียงสำหรับ edge-tts เช่น "+50%"
             audio_player: instance ของ AudioPlayer (ถ้าไม่ส่งมา จะสร้างใหม่)
-            gemini_voice: ชื่อเสียง Gemini Native TTS (default อ่านจาก JARVIS_GEMINI_TTS_VOICE หรือ "Charon")
+            gemini_voice: ชื่อเสียง Gemini Native TTS (default อ่านจาก JARVIS_GEMINI_TTS_VOICE หรือ "Iapetus")
             provider: "gemini" หรือ "edge" (default อ่านจาก JARVIS_VOICE_TTS_PROVIDER หรือ "gemini")
         """
         self.voice = voice
@@ -1038,6 +1071,136 @@ class TTSModule:
         """Alias ของ _prepare_speech_text สำหรับความเข้ากันได้กับโมดูลภายนอก"""
         return self._prepare_speech_text(text)
 
+    @property
+    def gemini_live_models(self) -> Tuple[str, ...]:
+        raw = os.getenv(
+            "JARVIS_GEMINI_LIVE_MODELS",
+            ",".join(DEFAULT_GEMINI_LIVE_MODELS),
+        )
+        models = tuple(m.strip() for m in (raw or "").split(",") if m.strip())
+        return models or DEFAULT_GEMINI_LIVE_MODELS
+
+    def _synthesize_gemini_live_ws_wav_bytes(self, spoken_text: str, timeout: float = 10.0) -> bytes:
+        """
+        Fallback สังเคราะห์เสียงผ่าน Gemini Live BidiGenerateContent WebSocket เมื่อ REST TTS ไม่พร้อม:
+          - ล็อกใช้โมเดลหลัก `gemini-3.1-flash-live-preview` พร้อม retry 1 รอบก่อนตกไป `gemini-3.8-live`
+          - ตั้งค่า `temperature: 0.45` ใน generationConfig เพื่อคุมความนิ่งของน้ำเสียงไม่ให้แกว่ง
+        """
+        gkey = self._get_gemini_api_key()
+        if not gkey or not spoken_text:
+            return b""
+        if (os.getenv("JARVIS_GEMINI_LIVE_ENABLED", "1") or "1").strip().lower() in ("0", "false", "off", "no"):
+            return b""
+        try:
+            import json
+            import websockets  # type: ignore
+        except ImportError:
+            return b""
+
+        voice_name = self.gemini_voice or DEFAULT_GEMINI_TTS_VOICE
+        ws_url = (
+            "wss://generativelanguage.googleapis.com/ws/"
+            f"google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={gkey}"
+        )
+        live_models = self.gemini_live_models
+        primary_model = live_models[0]
+
+        async def _fetch_live_wav() -> bytes:
+            now_m = time.monotonic()
+            attempts: List[Tuple[str, bool]] = []
+            # Lock primary model with 1 immediate retry before allowing fallback model
+            if now_m >= _GEMINI_LIVE_COOLDOWN_UNTIL.get(primary_model, 0.0):
+                attempts.append((primary_model, True))
+                attempts.append((primary_model, False))
+            for fb_model in live_models[1:]:
+                if now_m >= _GEMINI_LIVE_COOLDOWN_UNTIL.get(fb_model, 0.0):
+                    attempts.append((fb_model, False))
+
+            for model, is_first_primary_try in attempts:
+                if not self._is_generating and getattr(self._player, "_stop_playback", False):
+                    return b""
+                ws = None
+                try:
+                    ws = await websockets.connect(ws_url, open_timeout=4.5, close_timeout=1.5)
+                    setup_msg = {
+                        "setup": {
+                            "model": f"models/{model}",
+                            "generationConfig": {
+                                "responseModalities": ["AUDIO"],
+                                "temperature": DEFAULT_GEMINI_LIVE_TEMPERATURE,
+                                "speechConfig": {
+                                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
+                                },
+                            },
+                            "systemInstruction": {
+                                "parts": [
+                                    {
+                                        "text": (
+                                            "Read the exact Thai/English sentence provided by the user aloud verbatim "
+                                            "in natural warm Thai speech. Do NOT reply, answer, or add any extra words."
+                                        )
+                                    }
+                                ]
+                            },
+                        }
+                    }
+                    await ws.send(json.dumps(setup_msg))
+                    await asyncio.wait_for(ws.recv(), timeout=4.5)
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "clientContent": {
+                                    "turns": [{"role": "user", "parts": [{"text": spoken_text}]}],
+                                    "turnComplete": True,
+                                }
+                            }
+                        )
+                    )
+                    pcm_chunks: List[bytes] = []
+                    while True:
+                        raw_msg = await asyncio.wait_for(ws.recv(), timeout=min(timeout, 6.0))
+                        msg = json.loads(raw_msg)
+                        sc = msg.get("serverContent") or {}
+                        for p in (sc.get("modelTurn") or {}).get("parts") or []:
+                            ind = p.get("inlineData") or {}
+                            if ind.get("data"):
+                                pcm_chunks.append(base64.b64decode(ind["data"]))
+                        if sc.get("turnComplete"):
+                            break
+                    raw_pcm = b"".join(pcm_chunks)
+                    if raw_pcm:
+                        wav_bytes = gemini_audio_bytes_to_wav_bytes(raw_pcm, "audio/L16;codec=pcm;rate=24000")
+                        if wav_bytes and len(wav_bytes) > 44:
+                            wav_bytes = shape_jarvis_vocal_tone_wav_bytes(wav_bytes)
+                            logger.info(
+                                f"TTS: ✨ Gemini Live WS ({model}, voice={voice_name}, temp={DEFAULT_GEMINI_LIVE_TEMPERATURE}) "
+                                f"synthesized {len(wav_bytes)} bytes."
+                            )
+                            return wav_bytes
+                except Exception as exc:
+                    if is_first_primary_try:
+                        logger.warning(f"TTS: Gemini Live WS primary {model} attempt 1 failed ({exc}); retrying primary once...")
+                    else:
+                        _GEMINI_LIVE_COOLDOWN_UNTIL[model] = time.monotonic() + 25.0
+                        logger.warning(f"TTS: Gemini Live WS {model} failed ({exc}); cooldown 25s.")
+                finally:
+                    if ws is not None:
+                        try:
+                            await ws.close()
+                        except Exception:
+                            pass
+            return b""
+
+        try:
+            loop = asyncio.new_event_loop()
+            try:
+                return loop.run_until_complete(asyncio.wait_for(_fetch_live_wav(), timeout=timeout))
+            finally:
+                loop.close()
+        except Exception as exc:
+            logger.warning(f"TTS: Gemini Live WS wrapper failed: {exc}")
+            return b""
+
     def _synthesize_gemini_wav_bytes(self, spoken_text: str, timeout: float = 12.0) -> bytes:
         """
         เรียก Gemini Native TTS API ตามลำดับโมเดลใน JARVIS_GEMINI_TTS_MODELS
@@ -1095,7 +1258,7 @@ class TTSModule:
                     logger.warning(f"TTS: Gemini {model} HTTP {resp.status_code}: {resp.text[:160]}")
             except Exception as exc:
                 logger.warning(f"TTS: Gemini {model} request failed: {exc}")
-        return b""
+        return self._synthesize_gemini_live_ws_wav_bytes(spoken_text, timeout=min(timeout, 10.0))
 
     def _synthesize_pyttsx3_to_wav(self, spoken_text: str, output_wav_path: str) -> bool:
         """Offline fallback สุดท้ายด้วย pyttsx3 เมื่อทั้ง Gemini TTS และ edge-tts ใช้งานไม่ได้"""

@@ -1,7 +1,7 @@
 """
 Unit Tests for Gemini Native TTS Upgrade in modules/local_engine.py
 Covers:
-  1. Payload specification (NO systemInstruction, AUDIO modality, Charon/custom voice, Thai phonetics & dedupe)
+  1. Payload specification (NO systemInstruction, AUDIO modality, Iapetus/custom voice, Thai phonetics & dedupe)
   2. Dual audio format handling:
      - audio/wav (b"RIFF...") written directly without double WAV header
      - audio/L16;codec=pcm;rate=24000 wrapped into 1ch 16-bit 24kHz WAV
@@ -90,7 +90,7 @@ def test_gemini_tts_payload_contract_and_wav_enqueue(monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTestKey123456789")
     monkeypatch.setenv("JARVIS_VOICE_TTS_PROVIDER", "gemini")
     monkeypatch.setenv("JARVIS_GEMINI_TTS_MODELS", "gemini-3.8-flash-lite-tts,gemini-2.5-flash-preview-tts")
-    monkeypatch.setenv("JARVIS_GEMINI_TTS_VOICE", "Charon")
+    monkeypatch.setenv("JARVIS_GEMINI_TTS_VOICE", "Iapetus")
 
     enqueued = []
     player = MagicMock(spec=AudioPlayer)
@@ -140,7 +140,7 @@ def test_gemini_tts_payload_contract_and_wav_enqueue(monkeypatch):
     assert payload["generationConfig"]["responseModalities"] == ["AUDIO"]
     assert (
         payload["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"]
-        == "Charon"
+        == "Iapetus"
     )
     sent_text = payload["contents"][0]["parts"][0]["text"]
     assert "เอไอ" in sent_text
@@ -156,12 +156,13 @@ def test_gemini_tts_payload_contract_and_wav_enqueue(monkeypatch):
             content = f.read()
         assert content[:4] == b"RIFF"
         assert content.count(b"RIFF") == 1
-        # Verify J.A.R.V.I.S. Tone Shaper compressed duration slightly (+4.2% pitch lift)
+        # Verify J.A.R.V.I.S. movie_warm Tone Shaper warmed duration slightly (pitch_factor=0.965 -> -3.5%)
         with wave.open(io.BytesIO(content), "rb") as wf:
             assert wf.getnchannels() == 1
             assert wf.getsampwidth() == 2
             assert wf.getframerate() == 24000
-            assert 350 <= wf.getnframes() < 400
+            # 400 / 0.965 ≈ 415 frames
+            assert 405 <= wf.getnframes() <= 425
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
@@ -169,14 +170,110 @@ def test_gemini_tts_payload_contract_and_wav_enqueue(monkeypatch):
 
 def test_shape_jarvis_vocal_tone_dsp_transform():
     orig_wav = _make_valid_wav_bytes(sample_rate=24000, num_samples=2400)
-    shaped_wav = shape_jarvis_vocal_tone_wav_bytes(orig_wav, pitch_factor=1.042)
+    shaped_wav = shape_jarvis_vocal_tone_wav_bytes(orig_wav, pitch_factor=0.965)
     assert shaped_wav[:4] == b"RIFF"
     with wave.open(io.BytesIO(shaped_wav), "rb") as wf:
         assert wf.getnchannels() == 1
         assert wf.getsampwidth() == 2
         assert wf.getframerate() == 24000
-        # 2400 / 1.042 ≈ 2303 frames
-        assert 2290 <= wf.getnframes() <= 2315
+        # 2400 / 0.965 ≈ 2487 frames
+        assert 2475 <= wf.getnframes() <= 2500
+
+
+def test_movie_warm_fft_eq_boosts_chest_and_deesses_highs():
+    import numpy as np
+
+    sr = 24000
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+
+    def _sine_wav(freq: float) -> bytes:
+        pcm = (np.sin(2.0 * np.pi * freq * t) * 12000.0).astype(np.int16).tobytes()
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm)
+        return buf.getvalue()
+
+    def _rms(wav_bytes: bytes) -> float:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            arr = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16).astype(np.float32)
+        return float(np.sqrt(np.mean(arr ** 2)))
+
+    chest_in = _sine_wav(210.0)
+    sibil_in = _sine_wav(3800.0)
+    chest_out = shape_jarvis_vocal_tone_wav_bytes(chest_in, pitch_factor=1.0, deboom_strength=0.14, presence_boost=0.0, hud_ambience=0.03)
+    sibil_out = shape_jarvis_vocal_tone_wav_bytes(sibil_in, pitch_factor=1.0, deboom_strength=0.14, presence_boost=0.0, hud_ambience=0.03)
+    # 210 Hz chest tone must retain noticeably higher gain than 3.8 kHz de-essed tone
+    chest_ratio = _rms(chest_out) / _rms(chest_in)
+    sibil_ratio = _rms(sibil_out) / _rms(sibil_in)
+    assert chest_ratio > sibil_ratio + 0.15
+
+
+def test_gemini_live_ws_locks_primary_with_retry_and_temperature(monkeypatch):
+    import json
+    from unittest.mock import AsyncMock
+    import modules.local_engine as le
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaSyTestKey123456789")
+    monkeypatch.setenv("JARVIS_GEMINI_TTS_VOICE", "Iapetus")
+    monkeypatch.setenv("JARVIS_GEMINI_LIVE_MODELS", "gemini-3.1-flash-live-preview,gemini-3.8-live")
+    monkeypatch.setenv("JARVIS_GEMINI_LIVE_ENABLED", "1")
+    le._GEMINI_LIVE_COOLDOWN_UNTIL.clear()
+
+    player = MagicMock(spec=AudioPlayer)
+    player._stop_playback = False
+    tts = TTSModule(audio_player=player)
+    tts._is_generating = True
+
+    seen_setups = []
+    connect_calls = {"n": 0}
+    sample_pcm = base64.b64encode(b"\x08\x00" * 400).decode("ascii")
+
+    class _FakeWS:
+        def __init__(self, fail_first: bool):
+            self.fail_first = fail_first
+            self._recv_count = 0
+
+        async def send(self, msg):
+            obj = json.loads(msg)
+            if "setup" in obj:
+                seen_setups.append(obj["setup"])
+                if self.fail_first:
+                    raise RuntimeError("transient primary disconnect")
+
+        async def recv(self):
+            self._recv_count += 1
+            if self._recv_count == 1:
+                return json.dumps({"setupComplete": {}})
+            return json.dumps({
+                "serverContent": {
+                    "modelTurn": {"parts": [{"inlineData": {"data": sample_pcm}}]},
+                    "turnComplete": True,
+                }
+            })
+
+        async def close(self):
+            return None
+
+    async def _fake_connect(url, **kwargs):
+        connect_calls["n"] += 1
+        return _FakeWS(fail_first=(connect_calls["n"] == 1))
+
+    fake_ws_mod = MagicMock()
+    fake_ws_mod.connect = AsyncMock(side_effect=_fake_connect)
+
+    with patch.dict("sys.modules", {"websockets": fake_ws_mod}):
+        wav_bytes = tts._synthesize_gemini_live_ws_wav_bytes("ทดสอบเสียงสด")
+
+    assert wav_bytes[:4] == b"RIFF"
+    # Attempt 1 failed on primary -> Attempt 2 retried SAME primary (did NOT jump to gemini-3.8-live!)
+    assert len(seen_setups) == 2
+    assert seen_setups[0]["model"] == "models/gemini-3.1-flash-live-preview"
+    assert seen_setups[1]["model"] == "models/gemini-3.1-flash-live-preview"
+    assert seen_setups[1]["generationConfig"]["temperature"] == 0.45
+    assert seen_setups[1]["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"] == "Iapetus"
 
 
 def test_gemini_model_rotation_on_429_and_pcm_wrapping(monkeypatch):
@@ -222,7 +319,9 @@ def test_gemini_model_rotation_on_429_and_pcm_wrapping(monkeypatch):
         }
         return resp
 
-    with patch("modules.local_engine.requests.post", side_effect=fake_post):
+    with patch("modules.local_engine.requests.post", side_effect=fake_post), patch.object(
+        tts, "_synthesize_gemini_live_ws_wav_bytes", return_value=b""
+    ):
         tts._is_generating = True
         tts._generate_and_enqueue("ทดสอบสลับโมเดลสำรอง")
 
@@ -236,7 +335,8 @@ def test_gemini_model_rotation_on_429_and_pcm_wrapping(monkeypatch):
             assert wf.getnchannels() == 1
             assert wf.getsampwidth() == 2
             assert wf.getframerate() == 24000
-            assert 460 <= wf.getnframes() <= 500
+            # 500 / 0.965 ≈ 518 frames
+            assert 505 <= wf.getnframes() <= 535
     finally:
         if os.path.exists(wav_path):
             os.remove(wav_path)
