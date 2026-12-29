@@ -1226,6 +1226,90 @@ TOOLS_DEFINITION = [
                 "required": ["phone_number"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_hud_command",
+            "description": "ควบคุมกล้อง HUD แบบเรียลไทม์และวงกรอบวัตถุทีละชิ้น (เปิดกล้อง, ปิดกล้อง, วงกรอบวัตถุ, เพิ่มวัตถุ, ลบกรอบ, หรือล้างทั้งหมดเหลือแค่ชิ้นที่ระบุ)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open_camera", "close_camera", "highlight", "add", "remove", "keep_only", "clear"],
+                        "description": "คำสั่งควบคุม HUD"
+                    },
+                    "targets": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "รายชื่อวัตถุที่ต้องการวงกรอบ เพิ่ม ลบ หรือเก็บไว้ (เช่น ['pumpkin', 'keyboard'])"
+                    },
+                    "command_text": {
+                        "type": "string",
+                        "description": "ข้อความคำสั่งธรรมชาติจากเจ้านาย (กรณีให้ระบบช่วยแยก action และ targets อัตโนมัติ)"
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "pull_research_wall",
+            "description": "ดึงเอกสาร รายงาน ความจำ และความสัมพันธ์จากคลังทั้งหมดที่เกี่ยวกับหัวข้อที่ระบุขึ้นมาแสดงเป็น Multi-Card HUD เต็มหน้าจอ",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": "หัวข้อหรือชื่ออุปกรณ์/โปรเจกต์ที่ต้องการดึงข้อมูลขึ้นจอ (เช่น 'ESP32', 'Busy Bar', 'Orion-88')"
+                    }
+                },
+                "required": ["topic"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_research_wall",
+            "description": "สั่งปิดการ์ดข้อมูล/รายงานทั้งหมดที่ลอยกระจายอยู่บนหน้าเดสก์ท็อป (เช่น 'ปิดการ์ดทั้งหมด', 'เคลียร์หน้าจอ', 'close wall')",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "send_lan_http_request",
+            "description": "ส่งคำสั่ง HTTP (GET/POST/PUT) ตรงไปยังอุปกรณ์ฮาร์ดแวร์ในวง LAN ส่วนตัวเท่านั้น (192.168.x.x / 10.x.x.x / 172.16-31.x.x เช่น จอ LED Busy Bar, WLED, ESP32)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "URL เต็มของอุปกรณ์ในวง LAN (เช่น 'http://192.168.1.153/api/display')"
+                    },
+                    "method": {
+                        "type": "string",
+                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE"],
+                        "description": "HTTP method (ค่าเริ่มต้น POST)"
+                    },
+                    "payload": {
+                        "type": "object",
+                        "description": "JSON payload ที่ต้องการส่งเข้าอุปกรณ์"
+                    },
+                    "token": {
+                        "type": "string",
+                        "description": "(Optional) Bearer token หากอุปกรณ์ต้องการ"
+                    }
+                },
+                "required": ["url"]
+            }
+        }
     }
 ]
 

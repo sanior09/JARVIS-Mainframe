@@ -7701,6 +7701,10 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "trigger_learning_cycle": lambda a: __import__('jarvis_learning').trigger_learning_cycle_operation(a.get("topic", "")),
         "update_user_profile": lambda a: update_user_profile(a.get("key"), a.get("value")),
         "generate_image": lambda a: generate_image_operation(a.get("prompt")),
+        "vision_hud_command": lambda a: _exec_vision_hud_tool(a),
+        "pull_research_wall": lambda a: _exec_pull_research_wall_tool(a),
+        "close_research_wall": lambda a: _exec_close_research_wall_tool(),
+        "send_lan_http_request": lambda a: _exec_lan_http_tool(a),
         "generate_new_tool": lambda a: generate_new_tool_operation(a.get("tool_name"), a.get("code"), a.get("purpose")),
         "delete_custom_tool": lambda a: delete_custom_tool_operation(a.get("tool_name")),
         "self_patch_system": lambda a: self_patch_system_operation(a.get("action", "history"), a.get("description", ""), a.get("func_name", "")),
@@ -8259,6 +8263,78 @@ def iot_devices_status_api():
     return jsonify(get_devices_snapshot())
 
 
+def _exec_vision_hud_tool(args: dict) -> str:
+    from jarvis_core.vision_hud import apply_vision_command, parse_vision_command
+    from modules.native_hud_windows import notify_island
+    act = (args.get("action") or "").strip()
+    targets = args.get("targets") or []
+    raw_text = (args.get("command_text") or "").strip()
+    if not act and raw_text:
+        parsed = parse_vision_command(raw_text)
+        act, targets = parsed["action"], parsed["targets"]
+    try:
+        st = apply_vision_command(
+            action=act or "open_camera",
+            targets=targets,
+            image_base64=args.get("image_base64"),
+            raw_command=raw_text,
+        )
+        reply = st.get("last_reply") or "อัปเดต Live Vision HUD เรียบร้อยครับท่าน"
+        notify_island("Vision HUD", reply, icon="🎯")
+        return reply
+    except Exception as e:
+        return f"ไม่สามารถอัปเดต Vision HUD ได้: {e}"
+
+
+def _exec_pull_research_wall_tool(args: dict) -> str:
+    from jarvis_core.research_wall import pull_research_wall
+    from modules.native_hud_windows import notify_island
+    import subprocess
+    topic = str(args.get("topic") or "").strip()
+    try:
+        st = pull_research_wall(topic=topic, base_dir=BASE_DIR, vector_collections=_get_rag_collections())
+        titles = ", ".join(c["title"] for c in st.get("cards", [])[:4])
+        msg = f"ดึงข้อมูลเกี่ยวกับ '{topic}' ขึ้นหน้าจอ Research Wall แล้วครับ ({st['count']} การ์ด: {titles})"
+        notify_island("Research Wall", msg, icon="🗂️")
+        # Open native PyQt6 floating Research Wall window (no browser!)
+        wall_script = os.path.join(BASE_DIR, "modules", "native_hud_windows.py")
+        if os.path.exists(wall_script) and os.getenv("JARVIS_HEADLESS", "0") != "1":
+            try:
+                subprocess.Popen([sys.executable, wall_script, topic], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as pop_err:
+                logger.warning(f"[ResearchWall] Native window launch skipped: {pop_err}")
+        return msg
+    except Exception as e:
+        return f"ไม่สามารถดึง Research Wall ได้: {e}"
+
+
+def _exec_close_research_wall_tool() -> str:
+    from jarvis_core.research_wall import clear_research_wall
+    from modules.native_hud_windows import signal_close_desktop_cards
+    clear_research_wall()
+    signal_close_desktop_cards(BASE_DIR)
+    return "ปิดการ์ดข้อมูลทั้งหมดบนหน้าเดสก์ท็อปเรียบร้อยครับเจ้านาย"
+
+
+def _exec_lan_http_tool(args: dict) -> str:
+    from jarvis_core.lan_http_control import send_lan_http_request
+    from modules.native_hud_windows import notify_island
+    try:
+        res = send_lan_http_request(
+            url=str(args.get("url") or ""),
+            method=str(args.get("method") or "POST"),
+            payload=args.get("payload"),
+            token=args.get("token"),
+        )
+        if res.get("status") == "ok":
+            msg = f"ส่งคำสั่ง {res['method']} ไปที่ {res['url']} สำเร็จแล้วครับ (HTTP {res['http_status']}, {res['latency_ms']}ms)"
+            notify_island("LAN Control", msg, icon="⚡")
+            return msg
+        return f"ส่งคำสั่งไปที่ {res['url']} ไม่สำเร็จ: {res.get('error', 'unknown error')}"
+    except Exception as e:
+        return f"บล็อกหรือส่งคำสั่ง LAN HTTP ไม่สำเร็จ: {e}"
+
+
 @app.route('/api/iot/command', methods=['POST'])
 def iot_command_queue_api():
     """Queue a validated command (relay_on/off/toggle, led_set, reboot) for an IoT node."""
@@ -8272,6 +8348,85 @@ def iot_command_queue_api():
         value=body.get("value"),
     )
     return jsonify(res), (200 if ok else 400)
+
+
+@app.route('/api/iot/lan_http', methods=['POST'])
+def iot_lan_http_api():
+    """Execute a safe outbound LAN-only HTTP request (RFC1918 IPs only)."""
+    from jarvis_core.iot_bridge import verify_iot_token
+    from jarvis_core.lan_http_control import send_lan_http_request
+    if not verify_iot_token(request.headers.get("X-JARVIS-IOT-TOKEN")):
+        return jsonify({"status": "error", "message": "Unauthorized IoT token"}), 401
+    body = request.get_json(silent=True) or {}
+    try:
+        res = send_lan_http_request(
+            url=str(body.get("url", "")),
+            method=str(body.get("method", "POST")),
+            payload=body.get("payload"),
+            headers=body.get("headers"),
+            token=body.get("token"),
+            timeout_sec=float(body.get("timeout_sec", 5.0)),
+        )
+        return jsonify(res), (200 if res.get("status") == "ok" else 502)
+    except ValueError as ve:
+        return jsonify({"status": "error", "message": str(ve)}), 400
+
+
+@app.route('/api/hud/vision/state', methods=['GET'])
+def hud_vision_state_api():
+    """Return live Vision HUD camera state and active highlighted boxes."""
+    from jarvis_core.vision_hud import get_vision_state
+    return jsonify(get_vision_state())
+
+
+@app.route('/api/hud/vision/command', methods=['POST'])
+def hud_vision_command_api():
+    """Apply a live Vision HUD command (highlight/add/remove/keep_only/clear/open/close)."""
+    from jarvis_core.vision_hud import apply_vision_command, parse_vision_command
+    body = request.get_json(silent=True) or {}
+    action = str(body.get("action") or "").strip()
+    targets = body.get("targets") or []
+    raw_text = str(body.get("text") or "").strip()
+    if not action and raw_text:
+        parsed = parse_vision_command(raw_text)
+        action, targets = parsed["action"], parsed["targets"]
+    try:
+        st = apply_vision_command(
+            action=action,
+            targets=targets,
+            image_base64=body.get("image_base64"),
+            raw_command=raw_text,
+        )
+        return jsonify(st)
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
+
+
+@app.route('/api/hud/wall', methods=['GET'])
+def hud_wall_state_api():
+    """Return current Multi-Card Research Wall state and activity log."""
+    from jarvis_core.research_wall import get_wall_state
+    return jsonify(get_wall_state())
+
+
+@app.route('/api/hud/wall/pull', methods=['POST'])
+def hud_wall_pull_api():
+    """Search local libraries and project matching multi-card reports onto the HUD wall."""
+    from jarvis_core.research_wall import pull_research_wall
+    body = request.get_json(silent=True) or {}
+    topic = str(body.get("topic") or "").strip()
+    try:
+        st = pull_research_wall(topic=topic, base_dir=BASE_DIR, vector_collections=_get_rag_collections())
+        return jsonify(st)
+    except ValueError as ve:
+        return jsonify({"status": "error", "message": str(ve)}), 400
+
+
+@app.route('/api/hud/wall/clear', methods=['POST'])
+def hud_wall_clear_api():
+    """Clear/hide the Multi-Card Research Wall."""
+    from jarvis_core.research_wall import clear_research_wall
+    return jsonify(clear_research_wall())
 
 
 @app.route('/api/status', methods=['GET'])

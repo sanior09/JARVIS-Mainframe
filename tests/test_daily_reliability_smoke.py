@@ -45,6 +45,11 @@ def test_core_files_compile():
         os.path.join("jarvis_core", "health_diagnostics.py"),
         os.path.join("jarvis_core", "memory_summarizer.py"),
         os.path.join("jarvis_core", "iot_bridge.py"),
+        os.path.join("jarvis_core", "vision_hud.py"),
+        os.path.join("jarvis_core", "research_wall.py"),
+        os.path.join("jarvis_core", "lan_http_control.py"),
+        os.path.join("modules", "native_hud_windows.py"),
+        os.path.join("jarvis_core", "tool_registry.py"),
         os.path.join("jarvis_core", "ai_router.py"),
         os.path.join("jarvis_core", "cognitive", "knowledge_graph.py"),
     ]
@@ -375,3 +380,128 @@ def test_iot_bridge_telemetry_alerts_commands_and_auth():
         conn.close()
         assert cnt == 1
     iot_bridge.reset_for_tests()
+
+
+def test_vision_hud_rose_sequence_and_command_parser():
+    from jarvis_core import vision_hud
+
+    vision_hud.reset_for_tests()
+    assert vision_hud.parse_vision_command("เปิดกล้อง")["action"] == "open_camera"
+    assert vision_hud.parse_vision_command("highlight the pumpkin")["targets"] == ["pumpkin"]
+    p_add = vision_hud.parse_vision_command("what about the mouse as well")
+    assert p_add["action"] == "add" and "mouse" in p_add["targets"]
+    p_keep = vision_hud.parse_vision_command("ล้างทั้งหมดเหลือแค่ฟักทอง")
+    assert p_keep["action"] == "keep_only" and "ฟักทอง" in p_keep["targets"]
+
+    fake_boxes = {
+        "pumpkin": [500, 420, 720, 580],
+        "keyboard": [300, 250, 490, 620],
+        "coffee cup": [290, 660, 480, 790],
+        "mouse": [520, 120, 680, 230],
+    }
+
+    def _mock_detector(_b64, targets):
+        out = []
+        for t in targets:
+            box = fake_boxes.get(t.lower(), [100, 100, 200, 200])
+            out.append({"label": t, "box_norm": box, "confidence": 0.96})
+        return out
+
+    st = vision_hud.apply_vision_command("open_camera")
+    assert st["camera_open"] is True
+
+    st = vision_hud.apply_vision_command("highlight", ["pumpkin"], image_base64="ZmFrZQ==", detector_fn=_mock_detector)
+    assert st["count"] == 1
+
+    st = vision_hud.apply_vision_command("highlight", ["keyboard", "coffee cup", "pumpkin"], image_base64="ZmFrZQ==", detector_fn=_mock_detector)
+    assert st["count"] == 3
+
+    st = vision_hud.apply_vision_command("add", ["mouse"], image_base64="ZmFrZQ==", detector_fn=_mock_detector)
+    assert st["count"] == 4
+
+    st = vision_hud.apply_vision_command("keep_only", ["pumpkin"])
+    assert st["count"] == 1 and st["boxes"][0]["label"] == "pumpkin"
+
+    st = vision_hud.apply_vision_command("clear")
+    assert st["count"] == 0
+    vision_hud.reset_for_tests()
+
+
+def test_research_wall_pulls_real_local_library_cards():
+    from jarvis_core import research_wall
+
+    research_wall.reset_for_tests()
+    st = research_wall.pull_research_wall("ESP32", ROOT_DIR)
+    assert st["visible"] is True
+    assert st["count"] >= 1
+    assert any("esp32" in (c["title"] + c["body"]).lower() for c in st["cards"])
+    assert len(st["activity_log"]) >= 1
+
+    cleared = research_wall.clear_research_wall()
+    assert cleared["visible"] is False and cleared["count"] == 0
+    assert not os.path.exists(os.path.join(ROOT_DIR, "templates", "live_hud.html"))
+    assert os.path.exists(os.path.join(ROOT_DIR, "modules", "native_hud_windows.py"))
+    research_wall.reset_for_tests()
+
+
+def test_desktop_card_scatter_random_non_repeating_and_close_signal():
+    from modules.native_hud_windows import (
+        _close_signal_path,
+        compute_desktop_card_positions,
+        signal_close_desktop_cards,
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        p1 = compute_desktop_card_positions(1920, 1080, 6, base_dir=td)
+        p2 = compute_desktop_card_positions(1920, 1080, 6, base_dir=td)
+        assert len(p1) == 6 and len(p2) == 6
+        assert p1 != p2, "Consecutive scatter launches must never repeat the same layout"
+
+        # Verify cards are genuinely scattered across the screen width (not locked to 2 fixed X columns)
+        unique_xs = {x for x, _ in p1}
+        assert len(unique_xs) >= 3, f"Expected full-screen scatter, got X={unique_xs}"
+
+        assert signal_close_desktop_cards(base_dir=td) is True
+        assert os.path.exists(_close_signal_path(td))
+
+
+def test_lan_http_control_ssrf_guard_and_hello_world():
+    from jarvis_core import lan_http_control, reliability
+
+    reliability.reset_for_tests()
+    # Must block public internet, cloud metadata, loopback, and non-http schemes
+    for blocked in (
+        "https://google.com",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:5050/api/status",
+        "file:///C:/JARVIS/.env",
+        "http://8.8.8.8/",
+    ):
+        ok, _ = lan_http_control.validate_lan_url(blocked)
+        assert ok is False, f"SSRF guard failed to block {blocked}"
+
+    for allowed in ("http://192.168.1.153/api/display", "http://10.0.0.42/api", "http://172.16.5.10/status"):
+        ok, _ = lan_http_control.validate_lan_url(allowed)
+        assert ok is True, f"Should allow LAN URL {allowed}"
+
+    class _FakeResp:
+        status = 200
+
+        def read(self, _n=-1):
+            return b'{"result":"ok"}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with patch("urllib.request.urlopen", return_value=_FakeResp()):
+        res = lan_http_control.send_lan_http_request(
+            url="http://192.168.1.153/api/display",
+            method="POST",
+            payload={"text": "Hello, World!"},
+        )
+    assert res["status"] == "ok" and res["http_status"] == 200
+    assert reliability.get_health_snapshot()["lan_http_control"]["total_ok"] == 1
+    reliability.reset_for_tests()
