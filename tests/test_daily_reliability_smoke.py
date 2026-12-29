@@ -1,0 +1,377 @@
+"""
+tests/test_daily_reliability_smoke.py
+─────────────────────────────────────────────────────
+Fast, offline, zero-quota End-to-End Smoke Test Suite for J.A.R.V.I.S.
+Run after every code change:
+    pytest tests/test_daily_reliability_smoke.py -v
+"""
+
+import ast
+import os
+import py_compile
+import sqlite3
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if ROOT_DIR not in sys.path:
+    sys.path.insert(0, ROOT_DIR)
+
+
+def _load_function_from_jarvis(func_name: str, extra_ns: dict = None):
+    jarvis_path = os.path.join(ROOT_DIR, "jarvis.py")
+    with open(jarvis_path, "r", encoding="utf-8") as f:
+        tree = ast.parse(f.read(), filename=jarvis_path)
+    fn_node = next(
+        n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == func_name
+    )
+    ns = dict(extra_ns or {})
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), jarvis_path, "exec"), ns)
+    return ns[func_name]
+
+
+def test_core_files_compile():
+    targets = [
+        "jarvis.py",
+        "jarvis_auto_ingest.py",
+        os.path.join("jarvis_core", "reliability.py"),
+        os.path.join("jarvis_core", "media_generator.py"),
+        os.path.join("jarvis_core", "rag_ingest.py"),
+        os.path.join("jarvis_core", "health_diagnostics.py"),
+        os.path.join("jarvis_core", "memory_summarizer.py"),
+        os.path.join("jarvis_core", "iot_bridge.py"),
+        os.path.join("jarvis_core", "ai_router.py"),
+        os.path.join("jarvis_core", "cognitive", "knowledge_graph.py"),
+    ]
+    for rel in targets:
+        full = os.path.join(ROOT_DIR, rel)
+        assert os.path.exists(full), f"Missing core file: {rel}"
+        py_compile.compile(full, doraise=True)
+
+
+def test_reliability_monitor_lifecycle():
+    from jarvis_core import reliability
+
+    reliability.reset_for_tests()
+    assert reliability.get_overall_status() == "ok"
+
+    reliability.record_provider_failure("groq", "429 Rate limit exceeded", latency_ms=120.5)
+    assert reliability.get_overall_status() == "degraded"
+    snap = reliability.get_health_snapshot()
+    assert snap["groq"]["status"] == "degraded"
+    assert snap["groq"]["consecutive_failures"] == 1
+
+    reliability.record_provider_failure("groq", "503 Service unavailable")
+    reliability.record_provider_failure("groq", "503 Service unavailable")
+    assert reliability.get_health_snapshot()["groq"]["status"] == "down"
+
+    reliability.record_fallback("groq", "gemini", reason="503 Service unavailable")
+    events = reliability.get_recent_events(limit=5)
+    assert len(events) == 1
+    assert events[0]["from"] == "groq"
+    assert events[0]["to"] == "gemini"
+
+    report = reliability.format_thai_status_report()
+    assert "DEGRADED" in report or "CRITICAL" in report
+    assert "groq -> gemini" in report
+
+    reliability.record_provider_ok("groq", latency_ms=85.0)
+    assert reliability.get_health_snapshot()["groq"]["status"] == "ok"
+    assert reliability.get_health_snapshot()["groq"]["active_fallback"] is None
+    reliability.reset_for_tests()
+
+
+def test_circuit_breaker_trips_and_recovers():
+    from modules.jarvis_circuit_breaker import APICircuitBreaker, CircuitOpenException, CircuitState
+
+    cb = APICircuitBreaker(failure_threshold=2, recovery_timeout=0)
+
+    def _boom():
+        raise RuntimeError("503 overloaded")
+
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            cb.call(_boom)
+    assert cb.state == CircuitState.OPEN
+
+    cb.recovery_timeout = 60
+    with pytest.raises(CircuitOpenException):
+        cb.call(lambda: "should-not-run")
+
+    cb.recovery_timeout = 0
+    cb.last_failure_time = 0.0
+    assert cb.call(lambda: "recovered") == "recovered"
+    assert cb.state == CircuitState.CLOSED
+
+
+def test_ai_router_silent_fallback_and_tracking():
+    from jarvis_core import ai_router, reliability
+    from modules.jarvis_circuit_breaker import groq_breaker
+
+    reliability.reset_for_tests()
+    groq_breaker.reset()
+
+    with (
+        patch.object(ai_router, "get_active_model", return_value="groq"),
+        patch.object(ai_router, "call_groq_model", side_effect=RuntimeError("429 TPM limit")),
+        patch.object(
+            ai_router,
+            "call_gemini_fallback",
+            return_value={"content": "ตอบกลับจากตัวสำรองครับท่าน"},
+        ),
+        patch.dict(os.environ, {"JARVIS_SKIP_EAR_CLEANER": "1", "GROQ_API_KEY": "dummy"}),
+    ):
+        res = ai_router.call_nachapol_core(
+            [{"role": "user", "content": "ทดสอบระบบสลับตัวสำรองครับ"}],
+            model="groq",
+        )
+
+    assert "content" in res and "ตัวสำรอง" in res["content"]
+    snap = reliability.get_health_snapshot()
+    assert snap["groq"]["total_failures"] >= 1
+    assert snap["gemini"]["total_ok"] >= 1
+    events = reliability.get_recent_events(limit=5)
+    assert any(e["from"] == "groq" and e["to"] == "gemini" for e in events)
+    reliability.reset_for_tests()
+    groq_breaker.reset()
+
+
+def test_image_magic_bytes_validation():
+    from jarvis_core.media_generator import is_valid_image_bytes
+
+    assert not is_valid_image_bytes(b"")
+    assert not is_valid_image_bytes(b"<html>503 Service Unavailable</html>" * 20)
+    assert is_valid_image_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 512)  # JPEG
+    assert is_valid_image_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 512)  # PNG
+    assert is_valid_image_bytes(b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 512)  # WEBP
+
+
+def test_image_generation_fallback_chain():
+    from jarvis_core import media_generator, reliability
+
+    reliability.reset_for_tests()
+    fake_jpeg = b"\xff\xd8\xff\xe0" + b"\x01" * 512
+
+    class _FakeResp:
+        def __init__(self, body, ctype="image/jpeg"):
+            self._body = body
+            self.headers = {"Content-Type": ctype}
+
+        def read(self):
+            return self._body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    call_log = []
+
+    def _fake_urlopen(req, timeout=20):
+        call_log.append(req.full_url)
+        if "model=flux" in req.full_url:
+            raise urllib.error.HTTPError(req.full_url, 503, "Service Unavailable", {}, None)
+        return _FakeResp(fake_jpeg)
+
+    with tempfile.TemporaryDirectory() as td:
+        with (
+            patch("urllib.request.urlopen", side_effect=_fake_urlopen),
+            patch.dict(os.environ, {"GEMINI_API_KEY": ""}),
+        ):
+            out, meta = media_generator.generate_image_with_fallback(
+                prompt="iron man reactor",
+                base_dir=td,
+                temp_images_dir=os.path.join(td, "temp_images"),
+            )
+
+    assert len(call_log) == 2
+    assert meta is not None and meta["provider"] == "image_pollinations"
+    assert "สลับใช้ตัวสำรอง image_pollinations อัตโนมัติ" in out
+    snap = reliability.get_health_snapshot()
+    assert snap["image_pollinations_flux"]["total_failures"] == 1
+    assert snap["image_pollinations"]["total_ok"] == 1
+    events = reliability.get_recent_events(limit=5)
+    assert events and events[0]["from"] == "image_pollinations_flux" and events[0]["to"] == "image_pollinations"
+    reliability.reset_for_tests()
+
+
+def test_chroma_router_and_auto_ingest_watcher():
+    import jarvis_auto_ingest
+    from jarvis_core.rag_ingest import resolve_ingest_target
+
+    cols = {
+        "research_notes": "RES",
+        "personal_memories": "PER",
+        "jarvis_document_brain": "DOC",
+    }
+    assert resolve_ingest_target(r"C:\JARVIS\data\trending_news\latest_trends.md", ".md", "ingested_knowledge", cols)[1] == "research_notes"
+    assert resolve_ingest_target(r"C:\JARVIS\notes\personal_diary.txt", ".txt", "ingested_knowledge", cols)[1] == "personal_memories"
+    assert resolve_ingest_target(r"C:\JARVIS\docs\esp32_datasheet.pdf", ".pdf", "ingested_knowledge", cols)[1] == "jarvis_document_brain"
+
+    seen = []
+    with tempfile.TemporaryDirectory() as td:
+        docs_dir = os.path.join(td, "docs")
+        os.makedirs(docs_dir, exist_ok=True)
+        with open(os.path.join(docs_dir, "spec.txt"), "w", encoding="utf-8") as f:
+            f.write("ESP32 spec")
+        jarvis_auto_ingest.run_ingestion(None, td, ingest_fn=lambda d: seen.append(d) or "ok", only_changed=False)
+        assert len(seen) == 3
+        seen.clear()
+        jarvis_auto_ingest.run_ingestion(None, td, ingest_fn=lambda d: seen.append(d) or "ok", only_changed=True)
+        assert seen == []
+        with open(os.path.join(docs_dir, "ignore.tmp"), "w", encoding="utf-8") as f:
+            f.write("tmp")
+        jarvis_auto_ingest.run_ingestion(None, td, ingest_fn=lambda d: seen.append(d) or "ok", only_changed=True)
+        assert seen == []
+
+
+def test_knowledge_graph_filter_and_real_sqlite_integrity():
+    from jarvis_core.cognitive.knowledge_graph import KnowledgeGraphEngine
+
+    prev_singleton = KnowledgeGraphEngine._instance
+    KnowledgeGraphEngine._instance = None
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            kg = KnowledgeGraphEngine(db_path=os.path.join(td, "kg.db"))
+            kg.extract_and_store("ตอบเป็นภาษาไทยเท่านั้น")
+            kg.extract_and_store("คุณคือใคร")
+            kg.extract_and_store("[บริบทความจำ]\nข้อความล่าสุดของเจ้านาย: สวัสดีครับ")
+            assert kg.conn.execute("SELECT COUNT(*) FROM triplets").fetchone()[0] == 0
+            kg.extract_and_store("ESP32 เชื่อมต่อกับ BME280")
+            assert kg.conn.execute("SELECT COUNT(*) FROM triplets").fetchone()[0] == 1
+            kg.conn.close()
+    finally:
+        KnowledgeGraphEngine._instance = prev_singleton
+
+    for rel in (
+        os.path.join("data", "jarvis.db"),
+        os.path.join("data", "jarvis_knowledge_graph.db"),
+        os.path.join("data", "jarvis_checkpoints.sqlite"),
+        os.path.join("data", "memory_core.db"),
+    ):
+        db_file = os.path.join(ROOT_DIR, rel)
+        assert os.path.exists(db_file), f"Missing DB: {rel}"
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        status = conn.execute("PRAGMA quick_check").fetchone()[0]
+        conn.close()
+        assert status == "ok", f"SQLite quick_check failed for {rel}: {status}"
+
+
+def test_health_payload_contract():
+    from jarvis_core.health_diagnostics import build_health_payload
+
+    payload = build_health_payload(ROOT_DIR)
+    for key in (
+        "status",
+        "uptime_sec",
+        "active_model",
+        "ram",
+        "databases",
+        "auto_ingest_alive",
+        "providers",
+        "recent_fallbacks",
+    ):
+        assert key in payload, f"Missing health key: {key}"
+    assert payload["databases"]["jarvis_db"]["exists"] is True
+    assert payload["databases"]["vector_db"]["exists"] is True
+
+
+def test_memory_summarizer_compaction_and_idempotency():
+    from datetime import datetime
+    from jarvis_core import memory_summarizer
+
+    with tempfile.TemporaryDirectory() as td:
+        jdb = os.path.join(td, "jarvis.db")
+        tdb = os.path.join(td, "tiered.db")
+        mdir = os.path.join(td, "summaries")
+        now = datetime(2026, 12, 29, 18, 0, 0)
+        ts_str = now.strftime("%Y-%m-%d %H:%M:%S")
+
+        conn = sqlite3.connect(jdb)
+        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, timestamp TEXT, content TEXT)")
+        conn.execute("CREATE TABLE episodic_memory (id INTEGER PRIMARY KEY, timestamp TEXT, user_text TEXT)")
+        conn.execute("CREATE TABLE mobile_chat_messages (id INTEGER PRIMARY KEY, created_at REAL, role TEXT, content TEXT)")
+        conn.execute("CREATE TABLE knowledge_graph (id INTEGER PRIMARY KEY, created_at REAL, entity_a TEXT, relation TEXT, entity_b TEXT)")
+        conn.execute("INSERT INTO memories (timestamp, content) VALUES (?, ?)", (ts_str, "ESP32 ใช้ไฟ 3.3V เท่านั้น"))
+        conn.execute("INSERT INTO episodic_memory (timestamp, user_text) VALUES (?, ?)", (ts_str, "โหมดสนทนาธรรมชาติ: ตอบเป็นภาษาไทยเท่านั้น\nข้อความล่าสุดของเจ้านาย: ทดสอบวงจร BME280"))
+        conn.execute("INSERT INTO mobile_chat_messages (created_at, role, content) VALUES (?, 'user', ?)", (now.timestamp(), "ขอสรุป pinout ESP32"))
+        conn.execute("INSERT INTO mobile_chat_messages (created_at, role, content) VALUES (?, 'assistant', 'llvm gibberish noise')", (now.timestamp(),))
+        conn.execute("INSERT INTO knowledge_graph (created_at, entity_a, relation, entity_b) VALUES (?, 'ESP32', 'USES', 'BME280')", (now.timestamp(),))
+        conn.commit()
+        conn.close()
+
+        daily1 = memory_summarizer.generate_summary(jdb, tdb, period="daily", now=now, mirror_dir=mdir)
+        daily2 = memory_summarizer.generate_summary(jdb, tdb, period="daily", now=now, mirror_dir=mdir)
+        weekly = memory_summarizer.generate_summary(jdb, tdb, period="weekly", now=now, mirror_dir=mdir)
+
+        assert daily1["content_hash"] == daily2["content_hash"]
+        assert "โหมดสนทนาธรรมชาติ" not in daily1["content"]
+        assert "llvm gibberish" not in daily1["content"]
+        assert "ESP32 ใช้ไฟ 3.3V เท่านั้น" in daily1["content"]
+        assert "ทดสอบวงจร BME280" in daily1["content"]
+        assert weekly["tier"] == "weekly_summary"
+
+        summaries = memory_summarizer.get_latest_summaries(tdb, limit=10)
+        assert len(summaries) == 2  # idempotent: 1 daily + 1 weekly
+        ctx = memory_summarizer.get_compact_summary_context(tdb, max_chars=500)
+        assert ctx.startswith("[CROSS-TIME MEMORY SUMMARY]:")
+        assert os.path.exists(os.path.join(mdir, "latest_daily_summary.md"))
+        assert os.path.exists(os.path.join(mdir, "latest_weekly_summary.md"))
+
+
+def test_iot_bridge_telemetry_alerts_commands_and_auth():
+    from jarvis_core import iot_bridge
+
+    iot_bridge.reset_for_tests()
+    with tempfile.TemporaryDirectory() as td:
+        mdb = os.path.join(td, "memory_core.db")
+
+        # Token enforcement
+        with patch.dict(os.environ, {"JARVIS_IOT_TOKEN": "s3cr3t-lab"}):
+            assert iot_bridge.verify_iot_token("s3cr3t-lab") is True
+            assert iot_bridge.verify_iot_token("wrong") is False
+            assert iot_bridge.verify_iot_token(None) is False
+
+        # Reject invalid command
+        ok, bad = iot_bridge.enqueue_command("esp32_desk_01", "rm_rf_root")
+        assert ok is False and "not allowed" in bad["error"]
+
+        # Enqueue valid command before ESP32 polls
+        ok, queued = iot_bridge.enqueue_command("esp32_desk_01", "relay_on", now=1000.0)
+        assert ok is True and queued["queue_depth"] == 1
+
+        # ESP32 posts high-temp + low-voltage reading and receives command
+        resp = iot_bridge.record_sensor_reading(
+            "esp32_desk_01",
+            {
+                "temperature_c": 39.2,
+                "humidity_pct": 60.0,
+                "voltage_v": 2.85,
+                "relay_on": False,
+                "room": "lab_desk",
+            },
+            db_path=mdb,
+            now=1005.0,
+        )
+        assert resp["status"] == "ok"
+        assert len(resp["commands"]) == 1 and resp["commands"][0]["action"] == "relay_on"
+        alert_codes = {a["code"] for a in resp["alerts"]}
+        assert "HIGH_TEMP" in alert_codes and "LOW_VOLTAGE" in alert_codes
+
+        snap_online = iot_bridge.get_devices_snapshot(now=1020.0)
+        assert snap_online["online"] == 1 and snap_online["devices"][0]["state"] == "online"
+        snap_offline = iot_bridge.get_devices_snapshot(now=1400.0)
+        assert snap_offline["online"] == 0 and snap_offline["devices"][0]["state"] == "offline"
+        assert "esp32_desk_01" in iot_bridge.format_thai_iot_summary(now=1020.0)
+
+        conn = sqlite3.connect(mdb)
+        cnt = conn.execute("SELECT COUNT(*) FROM iot_telemetry").fetchone()[0]
+        conn.close()
+        assert cnt == 1
+    iot_bridge.reset_for_tests()

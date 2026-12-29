@@ -126,12 +126,77 @@ class KnowledgeGraphEngine:
     def extract_and_store(self, user_msg: str, ai_response: str = ""):
         """
         Auto-extract factual entity-relation triplets from conversation dialogue and persist into SQLite.
+        Strictly skips questions, greetings, casual commands, system directives, and vague pronouns
+        so the Knowledge Graph stays clean and high-signal.
         """
         if not user_msg or len(user_msg.strip()) < 3:
             return
 
         import re
         text = user_msg.strip()
+
+        # Extract only latest user turn if mobile chat context/directives were prepended
+        if "ข้อความล่าสุดของเจ้านาย:" in text:
+            text = text.split("ข้อความล่าสุดของเจ้านาย:")[-1].strip()
+
+        # Skip system/internal directives or multi-line structured prompts
+        if (
+            not text
+            or len(text) > 160
+            or "\n" in text
+            or text.startswith("[")
+            or any(
+                mk in text
+                for mk in (
+                    "โหมดสนทนาธรรมชาติ",
+                    "โหมดคุยเสียงสด",
+                    "บริบทความจำจากแชทนี้ก่อนหน้า",
+                    "โจทย์ที่ต้องวางแผน",
+                    "Context:",
+                    "กฎสภา AI",
+                    "ตอบเป็นภาษาไทยเท่านั้น",
+                )
+            )
+        ):
+            return
+
+        # Skip questions and interrogative utterances
+        low_text = text.lower()
+        question_markers = (
+            "?", "ไหม", "มั้ย", "หรือเปล่า", "หรือป่าว", "อย่างไร", "ยังไง", "ทำไม",
+            "อะไร", "ใคร", "ที่ไหน", "เมื่อไหร่", "กี่", "ได้มั้ย", "ได้ไหม", "what ", "who ",
+            "where ", "when ", "why ", "how ",
+        )
+        if any(q in low_text for q in question_markers):
+            return
+
+        # Skip command/creative requests
+        command_prefixes = (
+            "ช่วย", "สร้างรูป", "วาดรูป", "เจนรูป", "เช็ค", "ตรวจสอบ", "เปิด", "ปิด",
+            "สลับ", "ส่ง", "จัดไฟ", "ประชุมสภา", "ค้นหา", "สวัสดี", "โอเค", "เอ้า",
+        )
+        if any(low_text.startswith(p) for p in command_prefixes):
+            return
+
+        bad_subjects = {
+            "มัน", "นี่", "นั่น", "คุณ", "ผม", "ฉัน", "เรา", "ตอบ", "โอเค", "เอ้า",
+            "ได้มั้ย", "ระบบ", "หน้าจอ", "สวัสดี", "มันคือ", "it", "this", "that", "you", "what",
+        }
+        bad_objects = {
+            "ไร", "ไรๆ", "อะไร", "ใคร", "ยังไง", "ยังไงบ้าง", "อย่างไร", "อย่างไรบ้าง",
+            "มั้ย", "ไหม", "ไม่", "ครับ", "ค่ะ", "ภาษาไทยเท่านั้น", "background",
+        }
+
+        def _is_clean_entity(val: str, bad_set: set, min_len: int = 2, max_len: int = 48) -> bool:
+            v = val.strip().lower()
+            if not (min_len <= len(v) <= max_len):
+                return False
+            if v in bad_set:
+                return False
+            if any(q in v for q in ("?", "ไหม", "มั้ย", "ยังไง", "อย่างไร", "อะไร")):
+                return False
+            return True
+
         extracted = []
 
         # Thai Semantic Patterns
@@ -154,11 +219,15 @@ class KnowledgeGraphEngine:
             for m in matches:
                 if fixed_subj:
                     obj = m.strip() if isinstance(m, str) else m[0].strip()
-                    if 1 < len(obj) < 60:
+                    if _is_clean_entity(obj, bad_objects, min_len=3, max_len=48):
                         extracted.append((fixed_subj, pred, obj, 0.85))
                 elif isinstance(m, tuple) and len(m) == 2:
                     subj, obj = m[0].strip(), m[1].strip()
-                    if 1 < len(subj) < 40 and 1 < len(obj) < 60 and subj != obj:
+                    if (
+                        _is_clean_entity(subj, bad_subjects, min_len=2, max_len=36)
+                        and _is_clean_entity(obj, bad_objects, min_len=3, max_len=48)
+                        and subj.lower() != obj.lower()
+                    ):
                         extracted.append((subj, pred, obj, 0.8))
 
         for s, p, o, conf in extracted:

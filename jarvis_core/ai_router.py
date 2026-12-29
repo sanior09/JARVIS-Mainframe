@@ -1289,17 +1289,27 @@ def call_nachapol_core(
         else:
             fallback_sequence = [primary] + [e for e in engines if e != primary]
 
+        from jarvis_core import reliability as _reliability  # noqa: PLC0415
+
         last_error = None
         for engine_key in fallback_sequence:
             name, func = engines[engine_key]
+            _t0 = time.perf_counter()
             try:
                 logger.debug(f"[ROUTER] Trying {name}...")
                 res = func()
+                _lat_ms = (time.perf_counter() - _t0) * 1000.0
+                _reliability.record_provider_ok(engine_key, latency_ms=_lat_ms)
+                if engine_key != primary:
+                    _reliability.record_fallback(primary, engine_key, reason=last_error or "primary unavailable")
+                    logger.info(f"[FALLBACK] Switched silently {primary.upper()} -> {engine_key.upper()} ({_lat_ms:.0f}ms)")
                 if isinstance(res, dict) and "content" in res and res["content"]:
                     res["content"] = sanitize_thai_cadence(res["content"])
                 return res
             except Exception as e:
+                _lat_ms = (time.perf_counter() - _t0) * 1000.0
                 last_error = e
+                _reliability.record_provider_failure(engine_key, e, latency_ms=_lat_ms)
                 logger.warning(f"[FALLBACK] {name} failed ({e}). Trying next...")
 
     except Exception as general_e:

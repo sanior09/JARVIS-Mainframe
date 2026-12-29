@@ -267,7 +267,10 @@ except (ImportError, Exception) as e:
 
 # --- Phase 9: Hardware Control, Overlays & Distillation ---
 try:
-    from jarvis_circuit_breaker import APICircuitBreaker  # type: ignore
+    try:
+        from jarvis_circuit_breaker import APICircuitBreaker  # type: ignore
+    except ImportError:
+        from modules.jarvis_circuit_breaker import APICircuitBreaker  # type: ignore
     from jarvis_computer_agent import AgenticComputerController  # type: ignore
     from jarvis_doc_parser import scan_and_parse_library  # type: ignore
     from jarvis_knowledge_harvester import autonomous_research  # type: ignore
@@ -1680,6 +1683,14 @@ personal_collection = _LockedCollectionProxy(
     chroma_client.get_or_create_collection(name="personal_memories"),
     lock=_CHROMA_COLLECTION_LOCK,
 )
+document_collection = _LockedCollectionProxy(
+    chroma_client.get_or_create_collection(name="jarvis_document_brain"),
+    lock=_CHROMA_COLLECTION_LOCK,
+)
+research_collection = _LockedCollectionProxy(
+    chroma_client.get_or_create_collection(name="research_notes"),
+    lock=_CHROMA_COLLECTION_LOCK,
+)
 memory_collection = personal_collection
 
 # --- [TEMPORAL MEMORY] Init 20-Year Memory System ---
@@ -1707,19 +1718,28 @@ try:
     
     def _trigger_ingest():
         """
-        Trigger the auto-ingestion pipeline for the personal ChromaDB collection.
+        Trigger the auto-ingestion pipeline with automatic ChromaDB bucket routing.
 
-        Calls jarvis_auto_ingest.run_ingestion and logs any errors.
-        Scheduled hourly via APScheduler and run once at startup.
+        Calls jarvis_auto_ingest.run_ingestion using ingest_local_directory_operation.
+        Scheduled hourly via APScheduler in addition to the 30s live folder watcher.
         """
         try:
-            jarvis_auto_ingest.run_ingestion(personal_collection, BASE_DIR)
+            _fn = globals().get("ingest_local_directory_operation")
+            if _fn is None:
+                return
+            jarvis_auto_ingest.run_ingestion(personal_collection, BASE_DIR, ingest_fn=_fn, only_changed=False)
         except (ImportError, ModuleNotFoundError, AttributeError) as e:
             logger.error(f"[AUTO-INGEST] Job failed: {e}")
 
-    logger.info("[BOOT] Starting background auto-ingestion thread...")
-    threading.Thread(target=_trigger_ingest, daemon=True).start()
-    logger.info("[BOOT] Ingestion thread started.")
+    logger.info("[BOOT] Starting background auto-ingestion live watcher...")
+    jarvis_auto_ingest.start_watcher(
+        personal_collection,
+        BASE_DIR,
+        ingest_fn_getter=lambda: globals().get("ingest_local_directory_operation"),
+        poll_seconds=30,
+        initial_delay_seconds=5,
+    )
+    logger.info("[BOOT] Auto-ingestion live watcher started (every 30s).")
 
     if 'jarvis_scheduler' in globals() and jarvis_scheduler:
         jarvis_scheduler.add_job(
@@ -1729,7 +1749,7 @@ try:
             id='auto_ingest_job', 
             replace_existing=True
         )
-        logger.info("[AUTO-INGEST] Background auto-ingestion job scheduled (every 1 hour).")
+        logger.info("[AUTO-INGEST] Background auto-ingestion backup job scheduled (every 1 hour).")
         
         # --- [TEMPORAL MEMORY] Nightly Consolidation at 02:00 ---
         def _nightly_memory_consolidation():
@@ -1751,6 +1771,19 @@ try:
                     )
             except (ImportError, ModuleNotFoundError, AttributeError) as ne:
                 logger.error(f"[NIGHTLY] Memory Consolidation failed: {ne}")
+
+            # --- [CROSS-TIME MEMORY] Daily / Weekly Compact Summary ---
+            try:
+                from datetime import datetime as _dt
+                from jarvis_core.memory_summarizer import generate_summary as _gen_summary
+                _tiered_db = os.path.join(BASE_DIR, "data", "jarvis_tiered_memory.db")
+                _mirror_dir = os.path.join(BASE_DIR, "data", "memory_summaries")
+                _gen_summary(JARVIS_DB_PATH, _tiered_db, period="daily", mirror_dir=_mirror_dir)
+                if _dt.now().weekday() == 6:  # Sunday
+                    _gen_summary(JARVIS_DB_PATH, _tiered_db, period="weekly", mirror_dir=_mirror_dir)
+                logger.info("[NIGHTLY] Daily/Weekly memory summaries updated.")
+            except Exception as se:
+                logger.error(f"[NIGHTLY] Memory Summary failed: {se}")
 
             # --- [COGNITIVE EVOLUTION] Nightly Sleep Consolidation & LoRA Optimization ---
             try:
@@ -6830,115 +6863,30 @@ def process_image_for_rag(file_path, file_name):
     finally:
         gc.collect()
 
+def _get_rag_collections():
+    return {
+        "personal_memories": globals().get("personal_collection"),
+        "jarvis_document_brain": globals().get("document_collection"),
+        "research_notes": globals().get("research_collection"),
+    }
+
+
+def _resolve_ingest_target(file_path: str, ext: str, tag: str = "ingested_knowledge"):
+    """Route ingested files to the matching ChromaDB collection automatically."""
+    from jarvis_core.rag_ingest import resolve_ingest_target
+    return resolve_ingest_target(file_path, ext, tag, _get_rag_collections())
+
+
 def ingest_local_directory_operation(directory_path, file_types=None, tag="ingested_knowledge"):
-    """[OMNI-READER RAG] สแกนไฟล์และเก็บลง Vector Database รวมทั้ง PDF, DOCX, Code"""
-    if not os.path.exists(directory_path):
-        return f"ไม่พบโฟลเดอร์ที่ระบุครับท่าน: {directory_path}"
-    
-    if file_types is None:
-        file_types = ['.py', '.txt', '.md', '.html', '.css', '.js', '.json', '.pdf', '.docx']
-        
-    count = 0
-    ignored = 0
-    
-    try:
-        import fitz 
-    except ImportError:
-        fitz = None
-    try:
-        from docx import Document as DocxDocument
-    except ImportError:
-        DocxDocument = None
-    try:
-        from langchain_text_splitters import RecursiveCharacterTextSplitter
-        text_splitter = RecursiveCharacterTextSplitter(chunk_size=1500, chunk_overlap=150, separators=["\n\n", "\n", " ", ""])
-    except ImportError:
-        text_splitter = None
-        
-    for root, dirs, files in os.walk(directory_path):
-        dirs[:] = [d for d in dirs if d not in ['.git', '__pycache__', 'node_modules', 'jarvis_vector_db', '.vscode']]
-        
-        for file in files:
-            ext = os.path.splitext(file)[1].lower()
-            if ext in file_types:
-                file_path = os.path.join(root, file)
-                if ext in ['.jpg', '.jpeg', '.png', '.webp']:
-                    threading.Thread(target=process_image_for_rag, args=(file_path, file), daemon=True).start()
-                    count += 1
-                    continue
-                    
-                if ext in ['.pyc', '.exe', '.db', '.sqlite', '.bin']:
-                    ignored += 1
-                    continue
-                    
-                try:
-                    import hashlib
-                    stat_res = os.stat(file_path)
-                    if stat_res.st_size > 50 * 1024 * 1024:
-                        ignored += 1
-                        continue
-                    file_mtime = int(stat_res.st_mtime)
-
-                    # Skip already-ingested unchanged files so restarts never re-embed or duplicate thousands of chunks
-                    try:
-                        existing = personal_collection.get(
-                            where={"path": file_path},
-                            limit=1,
-                            include=["metadatas"]
-                        )
-                        existing_ids = existing.get("ids") or []
-                        if existing_ids:
-                            metas = existing.get("metadatas") or [{}]
-                            prev_mtime = (metas[0] or {}).get("mtime")
-                            if prev_mtime is None or int(prev_mtime) == file_mtime:
-                                continue
-                    except Exception:
-                        pass
-
-                    extracted_text = ""
-
-                    if ext == '.pdf' and fitz:
-                        with fitz.open(file_path) as doc:
-                            extracted_text = "\n".join(page.get_text() for page in doc)  # type: ignore
-
-                    elif ext == '.docx' and DocxDocument:
-                        doc = DocxDocument(file_path)
-                        extracted_text = "\n".join(para.text for para in doc.paragraphs)
-
-                    else:
-                        with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                            extracted_text = f.read()
-
-                    if not extracted_text.strip():
-                        continue
-
-                    if text_splitter:
-                        chunks = text_splitter.split_text(extracted_text)
-                    else:
-                        chunks = [extracted_text[i:i+2000] for i in range(0, len(extracted_text), 2000)]
-
-                    path_hash = hashlib.md5(file_path.encode("utf-8", errors="ignore")).hexdigest()[:12]
-                    batch_docs = [f"File: {file}\nPath: {file_path}\nContent: {chunk}" for chunk in chunks]
-                    batch_metas = [{"path": file_path, "type": tag, "mtime": file_mtime} for _ in chunks]
-                    batch_ids = [f"ingest_{path_hash}_{idx}" for idx in range(len(chunks))]
-                    for b_start in range(0, len(batch_ids), 64):
-                        personal_collection.upsert(
-                            documents=batch_docs[b_start:b_start+64],
-                            metadatas=batch_metas[b_start:b_start+64],
-                            ids=batch_ids[b_start:b_start+64],
-                        )
-                    count += 1
-                except (IOError, OSError, FileNotFoundError, PermissionError) as e:
-                    logger.error(f"Failed to ingest {file_path}: {e}")
-                    ignored += 1
-            else:
-                ignored += 1
-                
-    msg = f"การดูดซับข้อมูล Omni-Reader เสร็จสิ้น! ประมวลผลไป {count} ไฟล์ "
-    if ignored > 0:
-        msg += f"(ข้าม {ignored} ไฟล์ที่อ่านไม่ได้) "
-    msg += "กระผมพร้อมตอบคำถามเกี่ยวกับเอกสารแล้วครับ"
-    return msg
+    """[OMNI-READER RAG] Delegated to jarvis_core.rag_ingest for modularity & low boot RAM."""
+    from jarvis_core.rag_ingest import ingest_local_directory
+    return ingest_local_directory(
+        directory_path=directory_path,
+        collections=_get_rag_collections(),
+        file_types=file_types,
+        tag=tag,
+        image_callback=globals().get("process_image_for_rag"),
+    )
 
 def analyze_molecular_structure_operation(element_name: str) -> str:
     """วิเคราะห์โครงสร้างโมเลกุลของธาตุหรือวัสดุใหม่ (Hyper-Tasking Simulation)"""
@@ -7401,77 +7349,31 @@ def generate_and_render_hologram_operation(prompt: str) -> str:
         logger.error(f"[Hologram Pipeline Error]: {e}")
         return f"เกิดข้อผิดพลาดฉุกเฉินในระบบโฮโลแกรม: {e}"
 
-def generate_image_operation(prompt: str) -> str:
-    """[PIPELINE] Text-to-Image Generation using Pollinations.ai"""
-    import urllib.parse
-    import urllib.request
-    import os
-    import time
-    import shutil
-    
-    try:
-        logger.info(f"[Image Generation] Generating image for prompt: {prompt}")
-        
-        encoded_prompt = urllib.parse.quote(prompt)
-        url = f"https://image.pollinations.ai/prompt/{encoded_prompt}.jpg?width=1024&height=1024&nologo=true"
-        
-        output_dir = os.path.join(BASE_DIR, "static", "generated_images")
-        os.makedirs(output_dir, exist_ok=True)
-        
-        filename = f"gen_img_{int(time.time())}.jpg"
-        filepath = os.path.join(output_dir, filename)
-        
-        logger.debug(f"[Image Generation] Downloading from {url}")
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=20) as response, open(filepath, 'wb') as out_file:  # nosec B310
-            data = response.read()
-            out_file.write(data)
-            
-        logger.info(f"[Image Generation] Image saved to {filepath}")
-        
-        # คัดลอกลง temp_images ทันทีเพื่อให้ LINE Messaging API ส่งรูปภาพเข้ามือถือเจ้านายได้
-        temp_img_dir = globals().get("TEMP_IMAGES_DIR") or os.path.join(BASE_DIR, "temp_images")
-        os.makedirs(temp_img_dir, exist_ok=True)
-        temp_filepath = os.path.join(temp_img_dir, filename)
-        shutil.copy2(filepath, temp_filepath)
+def _is_valid_image_bytes(data: bytes) -> bool:
+    """Validate real JPEG/PNG/WEBP magic bytes (delegated to jarvis_core.media_generator)."""
+    from jarvis_core.media_generator import is_valid_image_bytes
+    return is_valid_image_bytes(data)
 
-        # บันทึกสถานะรูปภาพล่าสุด
+
+def generate_image_operation(prompt: str) -> str:
+    """[PIPELINE] Text-to-Image Generation (delegated to jarvis_core.media_generator)."""
+    from jarvis_core.media_generator import generate_image_with_fallback
+
+    def _notify_island(fp: str) -> None:
+        from dynamic_island import send_to_island  # type: ignore
+        send_to_island("IMAGE", fp)
+
+    msg, metadata = generate_image_with_fallback(
+        prompt=prompt,
+        base_dir=BASE_DIR,
+        temp_images_dir=globals().get("TEMP_IMAGES_DIR"),
+        ngrok_public_url=globals().get("NGROK_PUBLIC_URL", ""),
+        on_island_notify=_notify_island,
+    )
+    if metadata is not None:
         global LAST_GENERATED_IMAGE_METADATA
-        ngrok = globals().get("NGROK_PUBLIC_URL", "")
-        public_url = f"{ngrok}/temp_images/{filename}" if ngrok else url
-        LAST_GENERATED_IMAGE_METADATA = {
-            "filename": filename,
-            "filepath": filepath,
-            "temp_filepath": temp_filepath,
-            "url": public_url,
-            "pollinations_url": url,
-            "timestamp": time.time(),
-            "prompt": prompt
-        }
-        
-        try:
-            from dynamic_island import send_to_island  # type: ignore
-            send_to_island("IMAGE", filepath)
-        except (requests.exceptions.RequestException, ConnectionError, OSError) as ex:
-            logger.error(f"[Image Generation] Dynamic Island trigger failed: {ex}")
-        
-        relative_path = f"/static/generated_images/{filename}"
-        return (
-            f"[WINDOW: Hologram Diagnostic]\n"
-            f"✅ สร้างรูปภาพเสร็จเรียบร้อยแล้วครับเจ้านาย!\n"
-            f"<img src='{public_url}'>\n"
-            f"![Generated Image]({public_url})\n"
-            f"Prompt: {prompt}\n"
-            f"[END_WINDOW]\n"
-            f"รูปภาพถูกสร้างเรียบร้อยและส่งเข้าสมาร์ตโฟนของคุณทาง LINE พร้อมแสดงตัวอย่างบน Dynamic Island แล้วครับ"
-        )
-        
-    except (requests.exceptions.RequestException, ConnectionError, OSError) as e:
-        logger.error(f"[Image Generation Error]: {e}")
-        return (
-            f"ไม่สามารถสร้างรูปภาพได้ชั่วคราวเนื่องจากบริการสร้างภาพภายนอกไม่พร้อมใช้งาน ({e}) "
-            "กรุณาแจ้งเจ้านายตรงๆ ตามนี้และห้ามเรียกเครื่องมือ generate_image ซ้ำในรอบนี้ครับ"
-        )
+        LAST_GENERATED_IMAGE_METADATA = metadata
+    return msg
 
 def compile_and_dispatch_os_payload_operation(user_instruction: str) -> str:
     """[CONDITIONAL AGENTIC PLANNER] แปลงเจตนาภาษามนุษย์ให้กลายเป็นสคริปต์มีเงื่อนไข พร้อมระบบ Screen-Aware Autonomous Workflow"""
@@ -8059,50 +7961,18 @@ def run_dynamic_tool(name, path, args):
         return f"เครื่องมือ '{name}' เกิดข้อขัดข้องระหว่างรัน: {e}"
 
 def get_semantic_memories(query, limit=5):
-    """สืบค้นความจำที่เกี่ยวข้องเชิงความหมายจาก Vector DB และ Graph DB"""
+    """สืบค้นความจำเชิงความหมายจาก Vector DB ทุกตู้และ Graph DB (delegated to jarvis_core.rag_ingest)."""
     try:
         if not query or personal_collection is None:
             return ""
-        
-        graph_context = ""
-        try:
-            with ThreadSafeDB.connect(JARVIS_DB_PATH, check_same_thread=False) as conn:
-                c = conn.cursor()
-                kw = query.split()
-                if kw:
-                    c.execute("SELECT entity_a, relation, entity_b FROM knowledge_graph WHERE entity_a LIKE ? OR entity_b LIKE ? LIMIT 5",
-                              (f"%{kw[0].lower()}%", f"%{kw[0].lower()}%"))
-                    rows = c.fetchall()
-                    if rows:
-                        graph_context = "\n[Graph-RAG Node Network]:\n" + "\n".join([f"- {r[0]} {r[1]} {r[2]}" for r in rows])
-        except: pass
-
-        p_res = personal_collection.query(
-            query_texts=[query], 
-            n_results=limit,
-            include=["documents", "metadatas", "distances"]
+        from jarvis_core.rag_ingest import query_semantic_memories
+        return query_semantic_memories(
+            query=query,
+            collections=_get_rag_collections(),
+            jarvis_db_path=JARVIS_DB_PATH,
+            db_connect_fn=ThreadSafeDB.connect,
+            limit=limit,
         )
-
-        if not p_res or not isinstance(p_res, dict):
-            return graph_context
-
-        combined_docs = []
-        docs = p_res.get('documents', [[]])[0]  # type: ignore
-        metas = p_res.get('metadatas', [[]])[0]  # type: ignore
-        distances = p_res.get('distances', [[]])[0]  # type: ignore
-
-        for i, doc in enumerate(docs):
-            
-            if distances[i] < 0.6: 
-                
-                meta = metas[i] if (i < len(metas) and metas[i] is not None) else {}
-                m_type = meta.get("type", "knowledge")
-                timestamp = meta.get("timestamp", "N/A")
-                combined_docs.append(f"◆ [{m_type} @ {timestamp}]: {doc}")
-
-        if combined_docs:
-            return "\n[คลังความจำ Neural Matrix]:\n" + "\n".join(combined_docs)
-        return ""
     except Exception as e:
         logger.error(f"Vector DB Search Error: {e}")
         return ""
@@ -8334,10 +8204,88 @@ def serve_temp_file(filename):
     """Serve ไฟล์ชั่วคราวสำหรับดาวน์โหลดผ่าน LINE"""
     return send_from_directory(TEMP_FILES_DIR, filename)
 
+def build_health_payload() -> dict:
+    """Build lightweight health & fallback diagnostics payload (delegated to jarvis_core.health_diagnostics)."""
+    from jarvis_core.health_diagnostics import build_health_payload as _build_health
+    return _build_health(BASE_DIR)
+
+
+@app.route('/api/health', methods=['GET'])
+def system_health_api():
+    """Detailed live health, RAM, DB, and provider failover diagnostics."""
+    return jsonify(build_health_payload())
+
+
+@app.route('/api/memory/summary', methods=['GET', 'POST'])
+def memory_summary_api():
+    """GET latest daily/weekly memory summaries, or POST to regenerate now."""
+    from jarvis_core.memory_summarizer import generate_summary, get_latest_summaries
+    tiered_db = os.path.join(BASE_DIR, "data", "jarvis_tiered_memory.db")
+    mirror_dir = os.path.join(BASE_DIR, "data", "memory_summaries")
+    if request.method == 'POST':
+        body = request.get_json(silent=True) or {}
+        period = str(body.get("period", "both")).lower().strip()
+        generated = []
+        if period in ("daily", "both"):
+            generated.append(generate_summary(JARVIS_DB_PATH, tiered_db, period="daily", mirror_dir=mirror_dir))
+        if period in ("weekly", "both"):
+            generated.append(generate_summary(JARVIS_DB_PATH, tiered_db, period="weekly", mirror_dir=mirror_dir))
+        return jsonify({"status": "ok", "generated": generated})
+    return jsonify({"status": "ok", "summaries": get_latest_summaries(tiered_db, limit=6)})
+
+
+@app.route('/api/iot/telemetry', methods=['POST'])
+def iot_telemetry_ingest_api():
+    """Receive ESP32/IoT sensor readings and return piggybacked pending commands."""
+    from jarvis_core.iot_bridge import record_sensor_reading, verify_iot_token
+    if not verify_iot_token(request.headers.get("X-JARVIS-IOT-TOKEN")):
+        return jsonify({"status": "error", "message": "Unauthorized IoT token"}), 401
+    body = request.get_json(silent=True) or {}
+    device_id = str(body.get("device_id", "")).strip()
+    if not device_id:
+        return jsonify({"status": "error", "message": "Missing device_id"}), 400
+    memory_core_db = os.path.join(BASE_DIR, "data", "memory_core.db")
+    try:
+        result = record_sensor_reading(device_id, body, db_path=memory_core_db)
+        return jsonify(result)
+    except ValueError as ve:
+        return jsonify({"status": "error", "message": str(ve)}), 400
+
+
+@app.route('/api/iot/devices', methods=['GET'])
+def iot_devices_status_api():
+    """List all registered ESP32/IoT nodes, latest metrics, and alerts."""
+    from jarvis_core.iot_bridge import get_devices_snapshot
+    return jsonify(get_devices_snapshot())
+
+
+@app.route('/api/iot/command', methods=['POST'])
+def iot_command_queue_api():
+    """Queue a validated command (relay_on/off/toggle, led_set, reboot) for an IoT node."""
+    from jarvis_core.iot_bridge import enqueue_command, verify_iot_token
+    if not verify_iot_token(request.headers.get("X-JARVIS-IOT-TOKEN")):
+        return jsonify({"status": "error", "message": "Unauthorized IoT token"}), 401
+    body = request.get_json(silent=True) or {}
+    ok, res = enqueue_command(
+        device_id=str(body.get("device_id", "")),
+        action=str(body.get("action", "")),
+        value=body.get("value"),
+    )
+    return jsonify(res), (200 if ok else 400)
+
+
 @app.route('/api/status', methods=['GET'])
 def system_status_api():
     """API สำหรับให้ Frontend เช็คว่า Mainframe ออนไลน์อยู่หรือไม่"""
-    return jsonify({"status": "online", "integrity": "nominal", "core": GROQ_MODEL})
+    from jarvis_core import reliability as _reliability
+    overall = _reliability.get_overall_status()
+    return jsonify({
+        "status": "online",
+        "integrity": "nominal" if overall == "ok" else overall,
+        "core": GROQ_MODEL,
+        "uptime_sec": _reliability.get_uptime_sec(),
+        "recent_fallbacks": len(_reliability.get_recent_events(limit=50)),
+    })
 
 @app.route('/api/computer/execute', methods=['POST'])
 def api_computer_execute():
