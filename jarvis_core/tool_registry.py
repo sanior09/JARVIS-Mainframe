@@ -1273,6 +1273,26 @@ TOOLS_DEFINITION = [
     {
         "type": "function",
         "function": {
+            "name": "deep_product_research",
+            "description": "สแกนของจากกล้อง (หรือรับชื่อสินค้า/หัวข้อ) แล้วค้นหาข้อมูล ราคา และรีวิวเชิงลึกพร้อมกันจากหลายแพลตฟอร์ม (Google, YouTube, TikTok, Facebook, Instagram, X, Pantip/Reddit, รูปภาพ, คลังเครื่อง) แล้วกระจายแสดงเป็นการ์ดลอยทั่วหน้าเดสก์ท็อป",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "(Optional) ชื่อสินค้าหรือหัวข้อ — หากเว้นว่างจะใช้กล้องสแกนของตรงหน้าอัตโนมัติ"
+                    },
+                    "capture_camera": {
+                        "type": "boolean",
+                        "description": "ตั้งเป็น true เพื่อถ่ายภาพจากกล้องเว็บแคมระบุสินค้าก่อนค้นรีวิว"
+                    }
+                }
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "close_research_wall",
             "description": "สั่งปิดการ์ดข้อมูล/รายงานทั้งหมดที่ลอยกระจายอยู่บนหน้าเดสก์ท็อป (เช่น 'ปิดการ์ดทั้งหมด', 'เคลียร์หน้าจอ', 'close wall')",
             "parameters": {

@@ -7703,6 +7703,7 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "generate_image": lambda a: generate_image_operation(a.get("prompt")),
         "vision_hud_command": lambda a: _exec_vision_hud_tool(a),
         "pull_research_wall": lambda a: _exec_pull_research_wall_tool(a),
+        "deep_product_research": lambda a: _exec_deep_product_research_tool(a),
         "close_research_wall": lambda a: _exec_close_research_wall_tool(),
         "send_lan_http_request": lambda a: _exec_lan_http_tool(a),
         "generate_new_tool": lambda a: generate_new_tool_operation(a.get("tool_name"), a.get("code"), a.get("purpose")),
@@ -8308,6 +8309,29 @@ def _exec_pull_research_wall_tool(args: dict) -> str:
         return f"ไม่สามารถดึง Research Wall ได้: {e}"
 
 
+def _exec_deep_product_research_tool(args: dict) -> str:
+    from jarvis_core.deep_product_intel import capture_webcam_frame_base64, gather_deep_product_cards
+    from modules.native_hud_windows import notify_island
+    import subprocess
+    query = str(args.get("query") or "").strip()
+    img_b64 = args.get("image_base64")
+    if not img_b64 and (args.get("capture_camera") or not query):
+        img_b64 = capture_webcam_frame_base64()
+    try:
+        intel = gather_deep_product_cards(query=query, image_base64=img_b64, base_dir=BASE_DIR)
+        msg = f"ค้นข้อมูลและรีวิวเชิงลึกของ '{intel['query']}' ครบ {intel['count']} แหล่งแล้วครับ ({intel['elapsed_sec']}s — Google, YouTube, TikTok, Facebook, IG, X, ราคา, รูปภาพ)"
+        notify_island("Deep Product Intel", msg, icon="🔍")
+        wall_script = os.path.join(BASE_DIR, "modules", "native_hud_windows.py")
+        if os.path.exists(wall_script) and os.getenv("JARVIS_HEADLESS", "0") != "1":
+            try:
+                subprocess.Popen([sys.executable, wall_script, "--show-last-intel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception as pop_err:
+                logger.warning(f"[DeepIntel] Native card launch skipped: {pop_err}")
+        return msg
+    except Exception as e:
+        return f"ไม่สามารถค้นข้อมูลเชิงลึกได้: {e}"
+
+
 def _exec_close_research_wall_tool() -> str:
     from jarvis_core.research_wall import clear_research_wall
     from modules.native_hud_windows import signal_close_desktop_cards
@@ -8427,6 +8451,22 @@ def hud_wall_clear_api():
     """Clear/hide the Multi-Card Research Wall."""
     from jarvis_core.research_wall import clear_research_wall
     return jsonify(clear_research_wall())
+
+
+@app.route('/api/intel/deep', methods=['POST'])
+def deep_product_intel_api():
+    """Identify an item from image (or accept query) and return multi-platform review cards."""
+    from jarvis_core.deep_product_intel import gather_deep_product_cards
+    body = request.get_json(silent=True) or {}
+    try:
+        res = gather_deep_product_cards(
+            query=str(body.get("query") or "").strip(),
+            image_base64=body.get("image_base64"),
+            base_dir=BASE_DIR,
+        )
+        return jsonify(res)
+    except Exception as e:
+        return jsonify({"status": "error", "message": str(e)}), 400
 
 
 @app.route('/api/status', methods=['GET'])

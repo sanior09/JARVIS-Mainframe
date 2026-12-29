@@ -23,8 +23,8 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from PyQt6.QtCore import Qt, QTimer, QRectF
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtCore import Qt, QTimer, QRectF, QUrl
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFrame,
@@ -44,6 +44,16 @@ KIND_COLORS = {
     "relation": "#fbbf24",
     "metric": "#34d399",
     "log": "#94a3b8",
+    "overview": "#38bdf8",
+    "price": "#34d399",
+    "google": "#4285f4",
+    "youtube": "#ff0033",
+    "tiktok": "#00f2ea",
+    "facebook": "#1877f2",
+    "instagram": "#e1306c",
+    "x": "#e2e8f0",
+    "reddit": "#ff6600",
+    "images": "#c084fc",
 }
 
 
@@ -323,11 +333,66 @@ class SingleFloatingCardWindow(QWidget):
         body.setStyleSheet("color: #cbd5e1; font-size: 11px;")
         layout.addWidget(body, 1)
 
+        # Optional thumbnail preview (camera frame or fetched image)
+        thumb_pix = self._load_card_pixmap(card)
+        if thumb_pix is not None:
+            img_lbl = QLabel()
+            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            img_lbl.setPixmap(thumb_pix.scaled(card_width - 28, 92, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            layout.addWidget(img_lbl)
+
+        # Optional clickable platform links
+        links = card.get("links") or []
+        if links:
+            btn_row = QHBoxLayout()
+            btn_row.setSpacing(4)
+            for lnk in links[:2]:
+                url = str(lnk.get("url") or "").strip()
+                lbl_txt = str(lnk.get("label") or "เปิดดู ↗")[:22]
+                if not url.startswith(("http://", "https://")):
+                    continue
+                b = QPushButton(lbl_txt)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet(
+                    f"QPushButton {{ background: rgba(15,23,42,0.85); color: {accent}; "
+                    f"border: 1px solid {accent}; border-radius: 5px; padding: 3px 6px; font-size: 9px; }}"
+                    f"QPushButton:hover {{ background: {accent}; color: #050912; }}"
+                )
+                b.clicked.connect(lambda _checked=False, u=url: QDesktopServices.openUrl(QUrl(u)))
+                btn_row.addWidget(b)
+            layout.addLayout(btn_row)
+
         tags = card.get("tags") or []
         if tags:
             tag_lbl = QLabel("  ".join(f"#{t}" for t in tags[:4]))
-            tag_lbl.setStyleSheet("color: #38bdf8; font-size: 9px;")
+            tag_lbl.setStyleSheet(f"color: {accent}; font-size: 9px;")
             layout.addWidget(tag_lbl)
+
+    @staticmethod
+    def _load_card_pixmap(card: Dict[str, Any]) -> Optional[QPixmap]:
+        raw_b64 = card.get("image_base64")
+        if raw_b64:
+            try:
+                data = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
+                pix = QPixmap()
+                if pix.loadFromData(base64.b64decode(data)):
+                    return pix
+            except Exception:
+                pass
+        img_url = str(card.get("image_url") or "").strip()
+        if img_url.startswith(("http://", "https://")):
+            try:
+                import urllib.request
+
+                req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=4) as resp:  # nosec B310
+                    raw = resp.read(512 * 1024)
+                pix = QPixmap()
+                if pix.loadFromData(raw):
+                    return pix
+            except Exception:
+                pass
+        return None
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -565,12 +630,9 @@ class DesktopCardScatterManager:
             except OSError:
                 pass
 
-    def show_topic(self, topic: str, watch_close: bool = True) -> Dict[str, Any]:
-        from jarvis_core.research_wall import pull_research_wall
-
+    def show_cards(self, cards: List[Dict[str, Any]], topic: str = "", watch_close: bool = True) -> int:
+        """Scatter an arbitrary list of HUD cards (library OR deep product intel) across the desktop."""
         self.close_all()
-        state = pull_research_wall(topic, self.base_dir)
-        cards = state.get("cards") or []
         screen = QApplication.primaryScreen()
         geo = screen.availableGeometry() if screen is not None else None
         sw = geo.width() if geo else 1366
@@ -578,8 +640,14 @@ class DesktopCardScatterManager:
         sx0 = geo.x() if geo else 0
         sy0 = geo.y() if geo else 0
 
-        card_w = min(315, max(240, sw // 4))
-        card_h = min(215, max(165, (sh - 130) // 3))
+        # Scale card footprint slightly smaller when displaying 8–12 cards together
+        if len(cards) >= 8:
+            card_w = min(285, max(220, sw // 5))
+            card_h = min(225, max(170, (sh - 120) // 3))
+        else:
+            card_w = min(315, max(240, sw // 4))
+            card_h = min(220, max(165, (sh - 130) // 3))
+
         coords = compute_desktop_card_positions(
             sw, sh, len(cards), card_w=card_w, card_h=card_h, base_dir=self.base_dir
         )
@@ -594,10 +662,17 @@ class DesktopCardScatterManager:
             self._register_close_watcher()
 
         notify_island(
-            "Research Wall",
+            "J.A.R.V.I.S. Intel Wall",
             f"กระจายการ์ด '{topic}' ทั่วหน้าเดสก์ท็อป {len(self.windows)} ใบ (กด Esc หรือสั่ง 'ปิดการ์ด' ได้ครับ)",
             icon="🗂️",
         )
+        return len(self.windows)
+
+    def show_topic(self, topic: str, watch_close: bool = True) -> Dict[str, Any]:
+        from jarvis_core.research_wall import pull_research_wall
+
+        state = pull_research_wall(topic, self.base_dir)
+        self.show_cards(state.get("cards") or [], topic=topic, watch_close=watch_close)
         return state
 
 
@@ -653,6 +728,11 @@ class LiveVisionOverlayWindow(QWidget):
         go_btn.setStyleSheet("background: rgba(56,189,248,0.25); color: #e0f2fe; border: 1px solid #38bdf8; padding: 6px 14px; border-radius: 6px;")
         go_btn.clicked.connect(self.run_command_from_input)
         bar.addWidget(go_btn)
+
+        intel_btn = QPushButton("🔍 ค้นลึกหลายเว็บ")
+        intel_btn.setStyleSheet("background: rgba(52,211,153,0.22); color: #d1fae5; border: 1px solid #34d399; padding: 6px 12px; border-radius: 6px;")
+        intel_btn.clicked.connect(self.run_deep_intel_from_frame)
+        bar.addWidget(intel_btn)
         layout.addLayout(bar)
 
         self.status_lbl = QLabel("พร้อมใช้งานครับเจ้านาย")
@@ -740,6 +820,23 @@ class LiveVisionOverlayWindow(QWidget):
         except Exception as exc:
             self.status_lbl.setText(f"ผิดพลาด: {exc}")
 
+    def run_deep_intel_from_frame(self) -> None:
+        from jarvis_core.deep_product_intel import gather_deep_product_cards
+
+        if not self._last_jpeg_b64:
+            self.status_lbl.setText("ยังไม่มีภาพจากกล้องครับท่าน")
+            return
+        self.status_lbl.setText("กำลังระบุสินค้าและค้นรีวิวหลายแพลตฟอร์ม...")
+        QApplication.processEvents()
+        try:
+            intel = gather_deep_product_cards(image_base64=self._last_jpeg_b64, base_dir=ROOT_DIR)
+            mgr = DesktopCardScatterManager(base_dir=ROOT_DIR)
+            mgr.show_cards(intel["cards"], topic=intel["query"])
+            self._intel_mgr = mgr  # keep window references alive
+            self.status_lbl.setText(f"กางข้อมูล '{intel['query']}' ครบ {intel['count']} การ์ด ({intel['elapsed_sec']}s)")
+        except Exception as exc:
+            self.status_lbl.setText(f"ค้นลึกไม่สำเร็จ: {exc}")
+
     def closeEvent(self, event) -> None:
         self._timer.stop()
         if self._cap is not None:
@@ -753,6 +850,34 @@ def launch_research_wall(topic: str = "JARVIS", mode: str = "desktop") -> None:
     if mode == "panel":
         win = FloatingResearchWallWindow(initial_topic=topic)
         win.show()
+        app.exec()
+    elif mode == "intel":
+        from jarvis_core.deep_product_intel import gather_deep_product_cards
+
+        intel = gather_deep_product_cards(query=topic, base_dir=ROOT_DIR)
+        mgr = DesktopCardScatterManager()
+        mgr.show_cards(intel["cards"], topic=intel["query"])
+        app.exec()
+    elif mode == "intel_camera":
+        from jarvis_core.deep_product_intel import capture_webcam_frame_base64, gather_deep_product_cards
+
+        frame_b64 = capture_webcam_frame_base64()
+        if not frame_b64:
+            print("Failed to capture webcam frame.")
+            sys.exit(1)
+        intel = gather_deep_product_cards(image_base64=frame_b64, base_dir=ROOT_DIR)
+        mgr = DesktopCardScatterManager()
+        mgr.show_cards(intel["cards"], topic=intel["query"])
+        app.exec()
+    elif mode == "last_intel":
+        from jarvis_core.deep_product_intel import load_last_intel_cache
+
+        cached = load_last_intel_cache()
+        if not cached or not cached.get("cards"):
+            print("No cached intel cards found.")
+            sys.exit(1)
+        mgr = DesktopCardScatterManager()
+        mgr.show_cards(cached["cards"], topic=cached.get("query", "Product Intel"))
         app.exec()
     else:
         mgr = DesktopCardScatterManager()
@@ -770,5 +895,14 @@ if __name__ == "__main__":
     if "--panel" in raw_args:
         chosen_mode = "panel"
         raw_args = [a for a in raw_args if a != "--panel"]
+    elif "--intel-camera" in raw_args:
+        chosen_mode = "intel_camera"
+        raw_args = [a for a in raw_args if a != "--intel-camera"]
+    elif "--show-last-intel" in raw_args:
+        chosen_mode = "last_intel"
+        raw_args = [a for a in raw_args if a != "--show-last-intel"]
+    elif "--intel" in raw_args:
+        chosen_mode = "intel"
+        raw_args = [a for a in raw_args if a != "--intel"]
     arg_topic = " ".join(raw_args).strip() or "JARVIS"
     launch_research_wall(arg_topic, mode=chosen_mode)

@@ -48,6 +48,7 @@ def test_core_files_compile():
         os.path.join("jarvis_core", "vision_hud.py"),
         os.path.join("jarvis_core", "research_wall.py"),
         os.path.join("jarvis_core", "lan_http_control.py"),
+        os.path.join("jarvis_core", "deep_product_intel.py"),
         os.path.join("modules", "native_hud_windows.py"),
         os.path.join("jarvis_core", "tool_registry.py"),
         os.path.join("jarvis_core", "ai_router.py"),
@@ -505,3 +506,64 @@ def test_lan_http_control_ssrf_guard_and_hello_world():
     assert res["status"] == "ok" and res["http_status"] == 200
     assert reliability.get_health_snapshot()["lan_http_control"]["total_ok"] == 1
     reliability.reset_for_tests()
+
+
+def test_deep_product_intel_camera_and_all_platforms():
+    from jarvis_core import deep_product_intel
+
+    def _mock_identify(_b64):
+        return {
+            "name": "Zippo Classic Chrome Lighter",
+            "brand": "Zippo",
+            "category": "Everyday Carry",
+            "search_query": "Zippo Classic Chrome Lighter",
+            "summary_th": "ไฟแช็กโลหะ Zippo รุ่นคลาสสิกสีโครเมียม",
+        }
+
+    def _mock_search(q, max_results=4):
+        return [
+            {
+                "title": f"Review hit for {q[:28]}",
+                "href": "https://example.com/review",
+                "body": "รีวิวใช้งานดีมาก ราคา ฿890 - ฿1,200 ของแท้รับประกันตลอดชีพ",
+            }
+        ]
+
+    def _mock_img_search(q, max_results=4):
+        return [{"title": f"{q} photo", "image": "https://example.com/img.jpg", "url": "https://example.com"}]
+
+    with tempfile.TemporaryDirectory() as td:
+        cache_file = os.path.join(td, "intel.json")
+        res = deep_product_intel.gather_deep_product_cards(
+            image_base64="ZmFrZV9jYW1lcmFfZnJhbWU=",
+            base_dir=ROOT_DIR,
+            search_fn=_mock_search,
+            image_search_fn=_mock_img_search,
+            identify_fn=_mock_identify,
+            use_llm_synthesis=False,
+            cache_path=cache_file,
+        )
+        assert res["status"] == "ok"
+        assert res["query"] == "Zippo Classic Chrome Lighter"
+        kinds = {c["kind"] for c in res["cards"]}
+        for expected in ("overview", "price", "google", "youtube", "tiktok", "facebook", "instagram", "x", "reddit", "images"):
+            assert expected in kinds, f"Missing platform card: {expected}"
+        price_card = next(c for c in res["cards"] if c["kind"] == "price")
+        assert "฿" in price_card["body"]
+        assert all(c.get("links") for c in res["cards"] if c["kind"] != "doc")
+
+        cached = deep_product_intel.load_last_intel_cache(cache_file)
+        assert cached is not None and cached["count"] == res["count"]
+        assert all("image_base64" not in c for c in cached["cards"])
+
+        # Text-only mode (image_base64=None) must never crash
+        res_txt = deep_product_intel.gather_deep_product_cards(
+            query="ESP32 DevKit V1",
+            image_base64=None,
+            base_dir=ROOT_DIR,
+            search_fn=_mock_search,
+            image_search_fn=_mock_img_search,
+            use_llm_synthesis=False,
+            cache_path=None,
+        )
+        assert res_txt["status"] == "ok" and res_txt["count"] >= 10
