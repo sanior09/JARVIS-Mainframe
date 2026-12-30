@@ -52,7 +52,10 @@ def test_core_files_compile():
         os.path.join("modules", "native_hud_windows.py"),
         os.path.join("jarvis_core", "tool_registry.py"),
         os.path.join("jarvis_core", "ai_router.py"),
+        os.path.join("jarvis_core", "intent_router.py"),
+        os.path.join("jarvis_core", "smarthome_telemetry.py"),
         os.path.join("jarvis_core", "cognitive", "knowledge_graph.py"),
+        os.path.join("jarvis_core", "cognitive", "thought_engine.py"),
     ]
     for rel in targets:
         full = os.path.join(ROOT_DIR, rel)
@@ -330,6 +333,13 @@ def test_memory_summarizer_compaction_and_idempotency():
         assert os.path.exists(os.path.join(mdir, "latest_daily_summary.md"))
         assert os.path.exists(os.path.join(mdir, "latest_weekly_summary.md"))
 
+        assert memory_summarizer.is_garbled_llm_output("llvm describesutzer keyst.sn mappings()/ GKitra") is True
+        assert memory_summarizer.is_garbled_llm_output("FileNotFoundExceptionWritableDatabaseCodigodden Spiel") is True
+        assert memory_summarizer.is_garbled_llm_output("รับทราบครับเจ้านาย ESP32 พร้อมใช้งาน") is False
+        assert memory_summarizer.is_garbled_llm_output(
+            "วิธีดึงข้อมูลระบบ $([System.Environment]::OSVersion.VersionString) ครับท่าน"
+        ) is False
+
 
 def test_iot_bridge_telemetry_alerts_commands_and_auth():
     from jarvis_core import iot_bridge
@@ -438,6 +448,26 @@ def test_research_wall_pulls_real_local_library_cards():
     assert any("esp32" in (c["title"] + c["body"]).lower() for c in st["cards"])
     assert len(st["activity_log"]) >= 1
 
+    # Verify exact filename / reference doc ranks above unrelated alphabetical docs
+    st_rank = research_wall.pull_research_wall("ESP32 DevKit V1", ROOT_DIR)
+    doc_titles = [c["title"] for c in st_rank["cards"] if c.get("kind") == "doc"]
+    assert doc_titles, "Expected doc cards for ESP32 DevKit V1"
+    assert doc_titles[0] == "esp32_arduino_reference.md", f"Expected esp32_arduino_reference.md first, got {doc_titles}"
+    doc_scores = [c["score"] for c in st_rank["cards"] if c.get("kind") == "doc"]
+    assert doc_scores == sorted(doc_scores, reverse=True)
+
+    # Synthetic tie-break test: filename + heading match beats single body mention even if alphabetically later
+    with tempfile.TemporaryDirectory() as td:
+        docs_dir = os.path.join(td, "docs")
+        os.makedirs(docs_dir, exist_ok=True)
+        with open(os.path.join(docs_dir, "A_AUDIT_LOG.md"), "w", encoding="utf-8") as f:
+            f.write("# Audit\nChecked bme280 sensor once.\n")
+        with open(os.path.join(docs_dir, "z_bme280_wiring_guide.md"), "w", encoding="utf-8") as f:
+            f.write("# BME280 Wiring Guide\nConnect VCC to 3.3V and SDA/SCL for bme280.\n")
+        syn_docs = research_wall._search_docs(td, ["bme280", "wiring"], max_cards=4)
+        assert syn_docs[0]["title"] == "z_bme280_wiring_guide.md"
+        assert syn_docs[0]["score"] > syn_docs[1]["score"]
+
     cleared = research_wall.clear_research_wall()
     assert cleared["visible"] is False and cleared["count"] == 0
     assert not os.path.exists(os.path.join(ROOT_DIR, "templates", "live_hud.html"))
@@ -521,6 +551,12 @@ def test_deep_product_intel_camera_and_all_platforms():
         }
 
     def _mock_search(q, max_results=4):
+        assert " OR " not in q, f"Unparenthesized OR query risks irrelevant hits: {q}"
+        if "site:youtube.com" in q:
+            return [
+                {"title": "Good YT review", "href": "https://www.youtube.com/watch?v=abc123", "body": "Solid build"},
+                {"title": "Leak Pantip spam", "href": "https://pantip.com/topic/999", "body": "Should be filtered out"},
+            ]
         return [
             {
                 "title": f"Review hit for {q[:28]}",
@@ -550,6 +586,9 @@ def test_deep_product_intel_camera_and_all_platforms():
             assert expected in kinds, f"Missing platform card: {expected}"
         price_card = next(c for c in res["cards"] if c["kind"] == "price")
         assert "฿" in price_card["body"]
+        yt_card = next(c for c in res["cards"] if c["kind"] == "youtube")
+        assert "Leak Pantip spam" not in yt_card["body"]
+        assert "Good YT review" in yt_card["body"]
         assert all(c.get("links") for c in res["cards"] if c["kind"] != "doc")
 
         cached = deep_product_intel.load_last_intel_cache(cache_file)
@@ -567,3 +606,39 @@ def test_deep_product_intel_camera_and_all_platforms():
             cache_path=None,
         )
         assert res_txt["status"] == "ok" and res_txt["count"] >= 10
+
+
+def test_phase2_extracted_modules_and_router_wiring():
+    from jarvis_core import intent_router, smarthome_telemetry
+    from jarvis_core.cognitive.thought_engine import AutonomousThoughtEngine
+    from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+    def _names(q: str) -> set:
+        return {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools(q, TOOLS_DEFINITION)}
+
+    assert "pull_research_wall" in _names("กางข้อมูล ESP32 บนจอ")
+    assert "deep_product_research" in _names("ช่วยหารีวิวสินค้าชิ้นนี้ให้หน่อย")
+    assert "close_research_wall" in _names("ปิดการ์ดทั้งหมด")
+    assert "vision_hud_command" in _names("ไฮไลท์คีย์บอร์ดในกล้อง")
+    assert "check_scam_phone_number" in _names("ใครโทรมา 081-234-5678")
+
+    # System 1 vs System 2 deterministic routing
+    assert intent_router.analyze_system_1_routing("สวัสดีครับ") is True
+    assert intent_router.analyze_system_1_routing("กางข้อมูล ESP32") is False
+    assert intent_router.analyze_system_1_routing("ปิดการ์ด") is False
+    assert intent_router.analyze_system_1_routing("081-234-5678") is False
+
+    # Lazy WMI guarantee on AutonomousThoughtEngine boot
+    eng = AutonomousThoughtEngine()
+    assert eng._wmi_probed is False and eng.wmi_client is None
+    eng.process_stimulus("ระบบมี bug พัง")
+    assert eng.get_neuro_levels()["cortisol"] > 0.5
+    eng.process_success()
+    assert "[SYNTHETIC NEUROTRANSMITTERS MATRIX]" in eng.get_neuro_prompt()
+
+    # RAM saturation forecast math
+    smarthome_telemetry.RAM_HISTORY_BUFFER.clear()
+    smarthome_telemetry.RAM_HISTORY_BUFFER.extend([60.0, 62.0, 64.0, 66.0, 68.0])
+    pred, risky = smarthome_telemetry.predict_ram_saturation(forecast_minutes=15)
+    assert pred > 95.0 and risky is True
+    smarthome_telemetry.RAM_HISTORY_BUFFER.clear()

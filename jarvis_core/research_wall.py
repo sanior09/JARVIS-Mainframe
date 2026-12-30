@@ -9,11 +9,12 @@ and local docs for a topic and formats them into sleek cards for the Live HUD.
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import threading
 import time
 from collections import deque
-from typing import Any, Deque, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 _LOCK = threading.RLock()
 _WALL_STATE: Dict[str, Any] = {
@@ -35,8 +36,92 @@ def log_hud_activity(category: str, message: str) -> None:
         })
 
 
+_SPLIT_TOKENS_RE = re.compile(r"[^0-9a-zA-Z\u0E00-\u0E7F]+")
+
+
+def _extract_headings(content: str, max_headings: int = 12) -> str:
+    headings: List[str] = []
+    for line in content.splitlines()[:160]:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            headings.append(stripped.lstrip("#").strip())
+            if len(headings) >= max_headings:
+                break
+    return " ".join(headings).lower()
+
+
+def _score_doc_match(
+    fn: str,
+    rel_path: str,
+    content_low: str,
+    headings_low: str,
+    terms: List[str],
+) -> Tuple[float, List[str]]:
+    stem_low = os.path.splitext(fn)[0].lower()
+    stem_tokens = set(t for t in _SPLIT_TOKENS_RE.split(stem_low) if t)
+    rel_low = rel_path.lower()
+    phrase = " ".join(terms).strip()
+    phrase_compact = re.sub(r"[^0-9a-zA-Z\u0E00-\u0E7F]+", "", phrase)
+    stem_compact = re.sub(r"[^0-9a-zA-Z\u0E00-\u0E7F]+", "", stem_low)
+
+    hay = f"{fn.lower()}\n{content_low}"
+    hits = [t for t in terms if t in hay]
+    if not hits:
+        return 0.0, []
+
+    score = 0.0
+    # Distinct term coverage (multi-term queries strongly reward covering more terms)
+    score += len(hits) * 14.0
+    if len(terms) > 1 and phrase and phrase in content_low:
+        score += 10.0
+
+    # Filename stem signals (exact phrase > whole token > substring)
+    if len(terms) > 1 and phrase_compact and phrase_compact in stem_compact:
+        score += 35.0
+    for t in hits:
+        if t in stem_tokens:
+            score += 30.0
+        elif t in stem_low:
+            score += 18.0
+
+    # Markdown heading signals
+    if headings_low:
+        if len(terms) > 1 and phrase and phrase in headings_low:
+            score += 15.0
+        for t in hits:
+            if t in headings_low:
+                score += 10.0
+
+    # Capped term frequency in document body
+    for t in hits:
+        tf = content_low.count(t)
+        if tf > 0:
+            score += min(tf, 8) * 1.5
+
+    # Small tie-breaker boost for curated knowledge_pack reference docs
+    if rel_low.startswith("docs/knowledge_pack/"):
+        score += 3.0
+
+    return round(score, 2), hits
+
+
+def _pick_excerpt(content: str, content_low: str, hits: List[str], terms: List[str]) -> str:
+    pos = -1
+    if len(terms) > 1:
+        pos = content_low.find(" ".join(terms))
+    if pos < 0:
+        # Prefer first hit that actually appears in body content (highest specificity first: longest)
+        for t in sorted(hits, key=len, reverse=True):
+            p = content_low.find(t)
+            if p >= 0:
+                pos = p
+                break
+    start = max(0, pos - 80) if pos >= 0 else 0
+    return content[start : start + 420].strip()
+
+
 def _search_docs(base_dir: str, terms: List[str], max_cards: int = 4) -> List[Dict[str, Any]]:
-    cards: List[Dict[str, Any]] = []
+    candidates: List[Tuple[float, str, Dict[str, Any]]] = []
     scan_roots = [
         os.path.join(base_dir, "docs"),
         os.path.join(base_dir, "learned_data"),
@@ -57,26 +142,32 @@ def _search_docs(base_dir: str, terms: List[str], max_cards: int = 4) -> List[Di
                     content = open(fp, "r", encoding="utf-8", errors="ignore").read()
                 except OSError:
                     continue
-                hay = f"{fn}\n{content}".lower()
-                hits = [t for t in terms if t in hay]
-                if not hits:
-                    continue
-                # Grab matching excerpt around first hit
-                pos = content.lower().find(hits[0])
-                start = max(0, pos - 80) if pos >= 0 else 0
-                excerpt = content[start : start + 420].strip()
                 rel_path = os.path.relpath(fp, base_dir).replace("\\", "/")
-                cards.append({
-                    "id": f"doc_{len(cards)+1}",
-                    "kind": "doc",
-                    "title": fn,
-                    "subtitle": rel_path,
-                    "body": excerpt,
-                    "tags": hits[:4],
-                    "source": "local_library",
-                })
-                if len(cards) >= max_cards:
-                    return cards
+                content_low = content.lower()
+                headings_low = _extract_headings(content)
+                score, hits = _score_doc_match(fn, rel_path, content_low, headings_low, terms)
+                if score <= 0.0 or not hits:
+                    continue
+                excerpt = _pick_excerpt(content, content_low, hits, terms)
+                candidates.append((
+                    score,
+                    rel_path,
+                    {
+                        "kind": "doc",
+                        "title": fn,
+                        "subtitle": rel_path,
+                        "body": excerpt,
+                        "tags": hits[:4],
+                        "source": "local_library",
+                        "score": score,
+                    },
+                ))
+
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    cards: List[Dict[str, Any]] = []
+    for idx, (_score, _rel, card) in enumerate(candidates[:max_cards], start=1):
+        card["id"] = f"doc_{idx}"
+        cards.append(card)
     return cards
 
 

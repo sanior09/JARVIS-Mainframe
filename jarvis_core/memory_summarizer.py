@@ -50,6 +50,44 @@ def _strip_system_directives(text: str) -> str:
     return s
 
 
+def is_garbled_llm_output(text: str) -> bool:
+    """
+    Detect BPE token-salad / corrupted fallback output (e.g. 'llvm describesutzer...',
+    'FileNotFoundExceptionWritableDatabaseCodigodden...', '*self resolver reads Chanel_CLASS...')
+    so corrupted responses are never persisted into episodic or long-term memory.
+    """
+    if not text:
+        return True
+    s = str(text).strip()
+    if not s:
+        return True
+    # Known BPE token-salad signatures observed from uncalibrated raw SLM checkpoints
+    low = s.lower()
+    if any(sig in low for sig in ("describesutzer", "codigodden", "eleanorcreds", "credsabra", "straint_eqkos")):
+        return True
+    thai_chars = len(re.findall(r"[\u0E00-\u0E7F]", s))
+    thai_ratio = thai_chars / max(1, len(s))
+    # If text contains genuine Thai prose (>=10% Thai chars), never flag embedded PowerShell/C# code expressions
+    if thai_ratio >= 0.10:
+        return False
+    # Glued pure-alphabetic multi-CamelCase token (>=34 letters with 4+ internal uppercase transitions)
+    for tok in s.split():
+        if tok.startswith(("http://", "https://", "C:\\", "/", "<img")):
+            continue
+        if re.fullmatch(r"[A-Za-z]{34,}", tok) and len(re.findall(r"[a-z][A-Z]", tok)) >= 3:
+            return True
+    # High script-mixing without Thai prose (e.g. Arabic/Vietnamese/CJK/Hangul/Replacement char salad)
+    if len(s) >= 40:
+        has_cjk = bool(re.search(r"[\u4E00-\u9FFF]", s))
+        has_hangul = bool(re.search(r"[\uAC00-\uD7AF]", s))
+        has_arabic = bool(re.search(r"[\u0600-\u06FF]", s))
+        has_latin_accents = bool(re.search(r"[áéíóúñüưșțÁÉÍÓÚÑÜ]", s))
+        has_replacement = "\ufffd" in s
+        if sum((has_cjk, has_hangul, has_arabic, has_latin_accents, has_replacement)) >= 2:
+            return True
+    return False
+
+
 def _ensure_tiered_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         """

@@ -6,7 +6,7 @@ import time
 from unittest.mock import MagicMock, patch
 import pytest
 
-from jarvis import AutonomousThoughtEngine
+from jarvis_core.cognitive.thought_engine import AutonomousThoughtEngine
 
 
 def test_engine_initial_state():

@@ -23,7 +23,7 @@ ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-from PyQt6.QtCore import Qt, QTimer, QRectF, QUrl
+from PyQt6.QtCore import Qt, QTimer, QRectF, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QImage, QPainter, QPen, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -116,12 +116,26 @@ class _ResearchCardWidget(QFrame):
             layout.addWidget(tag_lbl)
 
 
+FILTER_GROUPS: Dict[str, Optional[tuple]] = {
+    "ทั้งหมด": None,
+    "เว็บ": ("overview", "google", "report"),
+    "วิดีโอ": ("youtube", "tiktok"),
+    "โซเชียล": ("facebook", "instagram", "x", "reddit"),
+    "ราคา": ("price", "metric"),
+    "คลังในเครื่อง": ("doc", "relation", "log"),
+}
+
+
 class FloatingResearchWallWindow(QWidget):
     """Native PyQt6 floating multi-card Research Wall (no browser required)."""
 
     def __init__(self, base_dir: str = ROOT_DIR, initial_topic: str = "") -> None:
         super().__init__()
         self.base_dir = base_dir
+        self._all_cards: List[Dict[str, Any]] = []
+        self._current_topic: str = ""
+        self._active_filter: str = "ทั้งหมด"
+        self._filter_buttons: Dict[str, QPushButton] = {}
         self.setWindowTitle("J.A.R.V.I.S. — Native Research Wall")
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -205,6 +219,25 @@ class FloatingResearchWallWindow(QWidget):
         bar.addWidget(clr_btn)
         root.addLayout(bar)
 
+        # Platform / source filter bar
+        flt_row = QHBoxLayout()
+        flt_row.setSpacing(6)
+        for label in FILTER_GROUPS.keys():
+            fb = QPushButton(label)
+            fb.setCheckable(True)
+            fb.setChecked(label == "ทั้งหมด")
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.setStyleSheet(
+                "QPushButton { background: rgba(15,23,42,0.75); color: #94a3b8; border: 1px solid #334155; "
+                "border-radius: 12px; padding: 3px 10px; font-size: 11px; }"
+                "QPushButton:checked { background: rgba(56,189,248,0.28); color: #e0f2fe; border: 1px solid #38bdf8; font-weight: 600; }"
+            )
+            fb.clicked.connect(lambda _checked=False, name=label: self.set_filter(name))
+            self._filter_buttons[label] = fb
+            flt_row.addWidget(fb)
+        flt_row.addStretch(1)
+        root.addLayout(flt_row)
+
         # Scrollable card grid
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -238,17 +271,37 @@ class FloatingResearchWallWindow(QWidget):
         clear_research_wall()
         self.render_cards([], topic="")
 
-    def render_cards(self, cards: List[Dict[str, Any]], topic: str = "") -> None:
+    def set_filter(self, name: str) -> None:
+        if name not in FILTER_GROUPS:
+            return
+        self._active_filter = name
+        for k, btn in self._filter_buttons.items():
+            btn.setChecked(k == name)
+        self._render_filtered()
+
+    def _render_filtered(self) -> None:
         while self.grid.count():
             item = self.grid.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
+        allowed = FILTER_GROUPS.get(self._active_filter)
+        shown = [
+            c for c in self._all_cards
+            if allowed is None or str(c.get("kind") or "").lower() in allowed
+        ]
         cols = 3
-        for idx, card in enumerate(cards):
+        for idx, card in enumerate(shown):
             self.grid.addWidget(_ResearchCardWidget(card, self.grid_host), idx // cols, idx % cols)
-        label = f"{len(cards)} การ์ด" + (f" • '{topic}'" if topic else "")
+        label = f"{len(shown)}/{len(self._all_cards)} การ์ด" if allowed is not None else f"{len(shown)} การ์ด"
+        if self._current_topic:
+            label += f" • '{self._current_topic}'"
         self.count_lbl.setText(label)
+
+    def render_cards(self, cards: List[Dict[str, Any]], topic: str = "") -> None:
+        self._all_cards = list(cards)
+        self._current_topic = topic
+        self._render_filtered()
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key.Key_Escape:
@@ -263,16 +316,20 @@ class SingleFloatingCardWindow(QWidget):
     (just like the floating report wall in the ROSE clip — no enclosing container box!).
     """
 
+    _image_fetched = pyqtSignal(bytes)
+
     def __init__(
         self,
         card: Dict[str, Any],
         on_close_all=None,
         card_width: int = 310,
-        card_height: int = 215,
+        card_height: int = 235,
     ) -> None:
         super().__init__()
         self._on_close_all = on_close_all
         self._drag_offset = None
+        self._card_width = card_width
+        self._img_lbl: Optional[QLabel] = None
         accent = KIND_COLORS.get(str(card.get("kind", "report")), "#38bdf8")
 
         self.setWindowFlags(
@@ -290,7 +347,7 @@ class SingleFloatingCardWindow(QWidget):
         frame.setStyleSheet(
             f"""
             QFrame {{
-                background: rgba(6, 12, 26, 224);
+                background: rgba(6, 12, 26, 232);
                 border: 1px solid rgba(56, 189, 248, 0.36);
                 border-top: 3px solid {accent};
                 border-radius: 10px;
@@ -299,22 +356,42 @@ class SingleFloatingCardWindow(QWidget):
                 background: transparent;
                 border: none;
             }}
+            QScrollArea {{
+                background: transparent;
+                border: none;
+            }}
+            QScrollBar:vertical {{
+                width: 4px;
+                background: transparent;
+            }}
+            QScrollBar::handle:vertical {{
+                background: rgba(148, 163, 184, 0.38);
+                border-radius: 2px;
+            }}
             """
         )
         outer.addWidget(frame)
 
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setContentsMargins(12, 8, 12, 9)
         layout.setSpacing(4)
 
         hdr = QHBoxLayout()
+        badge = QLabel(str(card.get("kind") or "info").upper())
+        badge.setStyleSheet(
+            f"background: rgba(15,23,42,0.9); color: {accent}; border: 1px solid {accent}; "
+            "border-radius: 4px; padding: 1px 5px; font-size: 8px; font-weight: 700;"
+        )
+        hdr.addWidget(badge)
+
         title = QLabel(str(card.get("title") or "Report"))
         title.setWordWrap(True)
-        title.setStyleSheet("color: #f8fafc; font-size: 12px; font-weight: 700;")
+        title.setStyleSheet("color: #f8fafc; font-size: 11px; font-weight: 700;")
         hdr.addWidget(title, 1)
 
         close_btn = QPushButton("✕")
         close_btn.setFixedSize(20, 20)
+        close_btn.setToolTip("ปิดการ์ดนี้ (Esc = ปิดทั้งหมด)")
         close_btn.setStyleSheet(
             "QPushButton { background: transparent; color: #94a3b8; border: none; font-size: 11px; }"
             "QPushButton:hover { color: #ff2e55; }"
@@ -327,19 +404,32 @@ class SingleFloatingCardWindow(QWidget):
         sub.setStyleSheet(f"color: {accent}; font-size: 10px; font-weight: 600;")
         layout.addWidget(sub)
 
+        body_scroll = QScrollArea()
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body = QLabel(str(card.get("body") or ""))
         body.setWordWrap(True)
+        body.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         body.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        body.setStyleSheet("color: #cbd5e1; font-size: 11px;")
-        layout.addWidget(body, 1)
+        body.setStyleSheet("color: #cbd5e1; font-size: 10.5px; padding-right: 3px;")
+        body_scroll.setWidget(body)
+        layout.addWidget(body_scroll, 1)
 
-        # Optional thumbnail preview (camera frame or fetched image)
-        thumb_pix = self._load_card_pixmap(card)
-        if thumb_pix is not None:
-            img_lbl = QLabel()
-            img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            img_lbl.setPixmap(thumb_pix.scaled(card_width - 28, 92, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
-            layout.addWidget(img_lbl)
+        # Optional thumbnail preview (base64 loads instantly; remote URL fetches asynchronously)
+        raw_b64 = card.get("image_base64")
+        img_url = str(card.get("image_url") or "").strip()
+        if raw_b64:
+            pix = self._decode_base64_pixmap(raw_b64)
+            if pix is not None:
+                self._attach_pixmap(layout, pix)
+        elif img_url.startswith(("http://", "https://")):
+            self._img_lbl = QLabel("กำลังโหลดตัวอย่างภาพ...")
+            self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._img_lbl.setStyleSheet("color: #64748b; font-size: 9px;")
+            self._img_lbl.setMaximumHeight(82)
+            layout.addWidget(self._img_lbl)
+            self._image_fetched.connect(self._on_remote_image_ready)
+            self._start_async_image_fetch(img_url)
 
         # Optional clickable platform links
         links = card.get("links") or []
@@ -353,6 +443,7 @@ class SingleFloatingCardWindow(QWidget):
                     continue
                 b = QPushButton(lbl_txt)
                 b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setToolTip(url)
                 b.setStyleSheet(
                     f"QPushButton {{ background: rgba(15,23,42,0.85); color: {accent}; "
                     f"border: 1px solid {accent}; border-radius: 5px; padding: 3px 6px; font-size: 9px; }}"
@@ -368,30 +459,69 @@ class SingleFloatingCardWindow(QWidget):
             tag_lbl.setStyleSheet(f"color: {accent}; font-size: 9px;")
             layout.addWidget(tag_lbl)
 
-    @staticmethod
-    def _load_card_pixmap(card: Dict[str, Any]) -> Optional[QPixmap]:
-        raw_b64 = card.get("image_base64")
-        if raw_b64:
-            try:
-                data = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
-                pix = QPixmap()
-                if pix.loadFromData(base64.b64decode(data)):
-                    return pix
-            except Exception:
-                pass
-        img_url = str(card.get("image_url") or "").strip()
-        if img_url.startswith(("http://", "https://")):
+    def _attach_pixmap(self, layout: QVBoxLayout, pix: QPixmap) -> None:
+        lbl = QLabel()
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setPixmap(
+            pix.scaled(
+                max(80, self._card_width - 28),
+                82,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        )
+        layout.addWidget(lbl)
+        self._img_lbl = lbl
+
+    def _on_remote_image_ready(self, raw: bytes) -> None:
+        if self._img_lbl is None:
+            return
+        if not raw:
+            self._img_lbl.hide()
+            return
+        pix = QPixmap()
+        if pix.loadFromData(raw):
+            self._img_lbl.setText("")
+            self._img_lbl.setPixmap(
+                pix.scaled(
+                    max(80, self._card_width - 28),
+                    82,
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+            )
+        else:
+            self._img_lbl.hide()
+
+    def _start_async_image_fetch(self, img_url: str) -> None:
+        import threading
+
+        def _worker() -> None:
+            raw = b""
             try:
                 import urllib.request
 
                 req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=4) as resp:  # nosec B310
                     raw = resp.read(512 * 1024)
-                pix = QPixmap()
-                if pix.loadFromData(raw):
-                    return pix
             except Exception:
+                raw = b""
+            try:
+                self._image_fetched.emit(raw)
+            except RuntimeError:
                 pass
+
+        threading.Thread(target=_worker, daemon=True, name="hud-img-fetch").start()
+
+    @staticmethod
+    def _decode_base64_pixmap(raw_b64: str) -> Optional[QPixmap]:
+        try:
+            data = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
+            pix = QPixmap()
+            if pix.loadFromData(base64.b64decode(data)):
+                return pix
+        except Exception:
+            pass
         return None
 
     def mousePressEvent(self, event) -> None:
@@ -436,7 +566,7 @@ def _load_prev_positions(base_dir: str = ROOT_DIR) -> List[tuple]:
     try:
         data = json.load(open(p, "r", encoding="utf-8"))
         raw = data.get("positions") or []
-        return [(int(x), int(y)) for x, y in raw if isinstance(x, (int, float)) or True][:20]
+        return [(int(x), int(y)) for x, y in raw if isinstance(x, (int, float)) and isinstance(y, (int, float))][:20]
     except Exception:
         return []
 
@@ -642,11 +772,11 @@ class DesktopCardScatterManager:
 
         # Scale card footprint slightly smaller when displaying 8–12 cards together
         if len(cards) >= 8:
-            card_w = min(285, max(220, sw // 5))
-            card_h = min(225, max(170, (sh - 120) // 3))
+            card_w = min(295, max(225, sw // 5))
+            card_h = min(240, max(180, (sh - 120) // 3))
         else:
-            card_w = min(315, max(240, sw // 4))
-            card_h = min(220, max(165, (sh - 130) // 3))
+            card_w = min(320, max(245, sw // 4))
+            card_h = min(230, max(175, (sh - 130) // 3))
 
         coords = compute_desktop_card_positions(
             sw, sh, len(cards), card_w=card_w, card_h=card_h, base_dir=self.base_dir

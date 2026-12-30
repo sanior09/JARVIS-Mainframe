@@ -180,15 +180,62 @@ def _ddg_image_search(query: str, max_results: int = 4) -> List[Dict[str, str]]:
     return results
 
 
+_PLATFORM_DOMAINS: Dict[str, tuple] = {
+    "youtube": ("youtube.com", "youtu.be"),
+    "tiktok": ("tiktok.com",),
+    "facebook": ("facebook.com", "fb.watch"),
+    "instagram": ("instagram.com",),
+    "x": ("x.com", "twitter.com"),
+    "community": ("pantip.com", "reddit.com"),
+}
+
+
+def _filter_hits_by_domain(hits: List[Dict[str, str]], allowed_domains: tuple) -> List[Dict[str, str]]:
+    if not allowed_domains:
+        return hits
+    out: List[Dict[str, str]] = []
+    seen_urls = set()
+    for h in hits:
+        href = (h.get("href") or "").strip()
+        if not href:
+            continue
+        try:
+            host = (urllib.parse.urlparse(href).hostname or "").lower()
+        except Exception:
+            host = ""
+        if host and any(host == d or host.endswith("." + d) for d in allowed_domains):
+            norm = href.split("#", 1)[0].rstrip("/")
+            if norm in seen_urls:
+                continue
+            seen_urls.add(norm)
+            out.append(h)
+    return out
+
+
+def _dedupe_hits(hits: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    seen = set()
+    for h in hits:
+        href = (h.get("href") or "").strip()
+        norm = href.split("#", 1)[0].rstrip("/") if href else h.get("title", "")
+        if norm in seen:
+            continue
+        seen.add(norm)
+        out.append(h)
+    return out
+
+
 def _format_hits_body(hits: List[Dict[str, str]], empty_msg: str) -> str:
     if not hits:
         return empty_msg
     lines: List[str] = []
     for i, h in enumerate(hits[:4], 1):
-        title = h.get("title") or "Link"
-        body = (h.get("body") or "").replace("\n", " ").strip()
-        if len(body) > 110:
-            body = body[:107] + "..."
+        title = re.sub(r"\s+", " ", (h.get("title") or "Link")).strip()
+        if len(title) > 78:
+            title = title[:75] + "..."
+        body = re.sub(r"\s+", " ", (h.get("body") or "")).strip()
+        if len(body) > 98:
+            body = body[:95] + "..."
         lines.append(f"{i}. {title}" + (f"\n   {body}" if body else ""))
     return "\n".join(lines)
 
@@ -338,15 +385,17 @@ def gather_deep_product_cards(
     urls = _direct_platform_urls(clean_q)
 
     # Step 2: Parallel search across platforms (strict timeout so slow sites never hang)
+    # Note: Keep OR clauses parenthesized or single-intent so DDG never returns unrelated hits.
     queries = {
         "google": f"{clean_q} review รีวิว",
         "price": f"{clean_q} ราคา THB price",
-        "youtube": f"site:youtube.com {clean_q} review OR รีวิว",
+        "youtube": f"site:youtube.com {clean_q}",
         "tiktok": f"site:tiktok.com {clean_q}",
         "facebook": f"site:facebook.com {clean_q}",
         "instagram": f"site:instagram.com {clean_q}",
-        "x": f"(site:x.com OR site:twitter.com) {clean_q}",
-        "community": f"(site:pantip.com OR site:reddit.com) {clean_q} review OR รีวิว",
+        "x": f"site:x.com {clean_q}",
+        "community": f"site:pantip.com {clean_q}",
+        "reddit": f"site:reddit.com {clean_q}",
     }
 
     hits_map: Dict[str, List[Dict[str, str]]] = {}
@@ -354,16 +403,24 @@ def gather_deep_product_cards(
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
         future_map = {
-            key: pool.submit(text_search, q_str, 4) for key, q_str in queries.items()
+            key: pool.submit(text_search, q_str, 5) for key, q_str in queries.items()
         }
         img_future = pool.submit(img_search, clean_q, 4)
 
         for key, fut in future_map.items():
             try:
-                hits_map[key] = fut.result(timeout=12.0)
+                raw_hits = fut.result(timeout=12.0)
+                if key in _PLATFORM_DOMAINS:
+                    hits_map[key] = _filter_hits_by_domain(raw_hits, _PLATFORM_DOMAINS[key])
+                elif key == "reddit":
+                    hits_map[key] = _filter_hits_by_domain(raw_hits, ("reddit.com",))
+                else:
+                    hits_map[key] = _dedupe_hits(raw_hits)
             except Exception as exc:
                 logger.debug(f"[DeepIntel] {key} timed out/failed: {exc}")
                 hits_map[key] = []
+        # Merge Pantip + Reddit cleanly into `community`
+        hits_map["community"] = _dedupe_hits(hits_map.get("community", [])[:2] + hits_map.get("reddit", [])[:2])
         try:
             img_hits = img_future.result(timeout=10.0)
         except Exception:
@@ -385,6 +442,21 @@ def gather_deep_product_cards(
                 links.append({"label": lbl, "url": href})
         if not links:
             links.append({"label": fallback_label, "url": fallback_url})
+        # Optional clickable link helper with fallback
+        return links
+
+    def _build_community_links() -> List[Dict[str, str]]:
+        links: List[Dict[str, str]] = []
+        for h in hits_map.get("community", [])[:2]:
+            href = h.get("href") or ""
+            if href.startswith(("http://", "https://")):
+                tag = "Pantip ↗" if "pantip.com" in href.lower() else "Reddit ↗"
+                links.append({"label": tag, "url": href})
+        if not links:
+            links = [
+                {"label": "Pantip ↗", "url": urls["pantip"]},
+                {"label": "Reddit ↗", "url": urls["reddit"]},
+            ]
         return links
 
     cards: List[Dict[str, Any]] = [
@@ -498,10 +570,7 @@ def gather_deep_product_cards(
                 "เปิดอ่านกระทู้ผู้ใช้จริงบน Pantip หรือ Reddit ได้ทันทีครับ",
             ),
             "tags": ["pantip", "reddit"],
-            "links": [
-                {"label": "Pantip ↗", "url": urls["pantip"]},
-                {"label": "Reddit ↗", "url": urls["reddit"]},
-            ],
+            "links": _build_community_links(),
             "source": "pantip+reddit",
         },
         {
