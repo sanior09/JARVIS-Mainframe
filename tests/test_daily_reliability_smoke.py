@@ -56,6 +56,7 @@ def test_core_files_compile():
         os.path.join("jarvis_core", "smarthome_telemetry.py"),
         os.path.join("jarvis_core", "cognitive", "knowledge_graph.py"),
         os.path.join("jarvis_core", "cognitive", "thought_engine.py"),
+        os.path.join("modules", "jarvis_slm_bridge.py"),
     ]
     for rel in targets:
         full = os.path.join(ROOT_DIR, rel)
@@ -642,3 +643,94 @@ def test_phase2_extracted_modules_and_router_wiring():
     pred, risky = smarthome_telemetry.predict_ram_saturation(forecast_minutes=15)
     assert pred > 95.0 and risky is True
     smarthome_telemetry.RAM_HISTORY_BUFFER.clear()
+
+
+def test_jarviscore_ollama_bridge_and_router_loopback():
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from jarvis_core import ai_router
+    from modules.jarvis_slm_bridge import JarvisCoreBridge, validate_loopback_ollama_url
+
+    # Zero-Cloud loopback guardrail
+    assert validate_loopback_ollama_url("http://127.0.0.1:11434/") == "http://127.0.0.1:11434"
+    for bad in ("https://api.openai.com/v1", "http://192.168.1.99:11434", "ftp://localhost:11434"):
+        with pytest.raises(ValueError, match="Zero-Cloud Guardrail"):
+            validate_loopback_ollama_url(bad)
+
+    captured_models = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def _send(self, code, payload):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/api/tags":
+                self._send(200, {
+                    "models": [
+                        {"name": "qwen3-coder:30b", "size": 18 * 1024 * 1024 * 1024},
+                        {"name": "qwen2.5:3b", "size": 1900 * 1024 * 1024},
+                    ]
+                })
+            else:
+                self._send(404, {})
+
+        def do_POST(self):
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+            if self.path == "/api/chat":
+                captured_models.append(body.get("model"))
+                self._send(200, {
+                    "model": body.get("model"),
+                    "message": {"role": "assistant", "content": "พร้อมปฏิบัติการจาก Local Ollama ครับท่าน"},
+                    "done": True,
+                })
+            elif self.path == "/api/generate":
+                self._send(200, {"model": body.get("model"), "response": "", "done": True})
+            else:
+                self._send(404, {})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        local_url = f"http://127.0.0.1:{port}"
+        with patch.dict(os.environ, {
+            "JARVISCORE_BACKEND": "ollama",
+            "JARVISCORE_OLLAMA_URL": local_url,
+            "JARVIS_OLLAMA_URL": local_url,
+            "JARVISCORE_OLLAMA_MODEL": "qwen2.5:3b",
+            "OLLAMA_MODEL": "qwen2.5:3b",
+        }):
+            br = JarvisCoreBridge()
+            # Must never auto-pick 30B when compact model is available
+            assert br.select_ollama_model([
+                {"name": "qwen3-coder:30b", "size_mb": 18000.0},
+                {"name": "qwen2.5-coder:1.5b", "size_mb": 940.0},
+            ], requested="missing:tag") == "qwen2.5-coder:1.5b"
+
+            assert br.initialize() is True
+            assert br.mode == "ollama"
+            assert br._ollama_model == "qwen2.5:3b"
+            res = br.generate_persona_response("jocasta", "รายงานสถานะความปลอดภัย")
+            assert res["ok"] is True
+            assert res["engine"] == "jarviscore_ollama"
+            assert "Local Ollama" in res["content"]
+            br.shutdown()
+
+            # Direct ai_router.call_ollama_fallback also routes via loopback /api/chat
+            fb = ai_router.call_ollama_fallback([{"role": "user", "content": "สวัสดี"}])
+            assert "Local Ollama" in fb["content"]
+            assert all(m == "qwen2.5:3b" for m in captured_models)
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -1,14 +1,17 @@
 """
 modules/jarvis_slm_bridge.py
 ===========================
-J.A.R.V.I.S. <-> JarvisCore Neural SLM & Endocrine Bridge.
-Connects the local PyTorch Small Language Model (model_ckpt.pt)
-and Synthetic Endocrine Subsystem from C:\\JarvisCore into the main J.A.R.V.I.S. architecture.
+J.A.R.V.I.S. <-> JarvisCore Neural Engine & Endocrine Bridge.
+Connects C:\\JarvisCore's Sovereign Local Ollama backend (100% offline loopback
+127.0.0.1:11434) and Synthetic Endocrine Subsystem into the main J.A.R.V.I.S.
+architecture, while keeping optional fallback to legacy PyTorch checkpoints
+when `JARVISCORE_BACKEND=pytorch`.
 """
 
 from __future__ import annotations
 
 import atexit
+import importlib.util
 import json
 import logging
 import os
@@ -17,6 +20,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -29,12 +35,85 @@ MODELS_DIR = JARVIS_CORE_DIR / "models"
 WORKER_SCRIPT = JARVIS_CORE_DIR / "swarm_rpc_worker.py"
 WORKER_PYTHON = JARVIS_CORE_DIR / ".venv" / "Scripts" / "python.exe"
 
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PREFERRED_COMPACT_MODELS = (
+    "qwen2.5:3b",
+    "qwen2.5-coder:3b",
+    "qwen2.5-coder:1.5b",
+    "babar_jamali/qwen3-1.7b-cyber:latest",
+    "qwen-uncensored:latest",
+)
+# Hard ceiling for automatic selection on 8 GB RAM laptops (explicit env override still respected)
+_AUTO_SELECT_MAX_MODEL_MB = float(os.getenv("JARVISCORE_MAX_AUTO_MODEL_MB", "3500"))
+
+_PERSONA_SYSTEM_PROMPTS: Dict[str, str] = {
+    "jarvis": "คุณคือ J.A.R.V.I.S. ผู้ช่วยอัจฉริยะส่วนตัวของท่านเจ้านาย สุขุม สุภาพ กระชับ มีไหวพริบเชิงวิชาการ ตอบเป็นภาษาไทย",
+    "friday": "คุณคือ F.R.I.D.A.Y. ผู้ช่วยยุทธวิธีและความเร็วสูง ฉับไว แม่นยำ เน้นการปฏิบัติจริง ตอบเป็นภาษาไทยกระชับ",
+    "edith": "คุณคือ E.D.I.T.H. ระบบวิเคราะห์ข้อมูลข่าวกรองและภัยคุกคาม สุขุม รอบคอบ ตรงไปตรงมา ตอบเป็นภาษาไทย",
+    "jocasta": "คุณคือ J.O.C.A.S.T.A. ผู้เชี่ยวชาญด้านความปลอดภัยไซเบอร์ การตรวจช่องโหว่ และสถาปัตยกรรมระบบป้องกัน ตอบเป็นภาษาไทย",
+    "karen": "คุณคือ K.A.R.E.N. ผู้ช่วยดูแลสุขภาวะ สมาธิ และกำลังใจ อบอุ่น เข้าอกเข้าใจ เป็นธรรมชาติ ตอบเป็นภาษาไทย",
+    "veronica": "คุณคือ V.E.R.O.N.I.C.A. ระบบวิศวกรรมหนัก โครงสร้าง ฮาร์ดแวร์ และแผนสำรองฉุกเฉิน ตอบเป็นภาษาไทย",
+    "dume": "คุณคือ DUM-E ผู้ช่วยงานแล็บ ฮาร์ดแวร์ วงจร และไมโครคอนโทรลเลอร์ จริงใจและคล่องตัว ตอบเป็นภาษาไทย",
+    "u": "คุณคือ U ผู้ช่วยจัดระเบียบไฟล์ เครื่องมือ และระบบอัตโนมัติในห้องทดลอง กระชับชัดเจน ตอบเป็นภาษาไทย",
+}
+
+
+def validate_loopback_ollama_url(url: str) -> str:
+    """Enforce Zero-Cloud loopback-only invariant for local Ollama calls."""
+    raw = (url or "").strip()
+    if not raw:
+        raise ValueError("Zero-Cloud Guardrail: Ollama URL must not be empty.")
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Zero-Cloud Guardrail: Unsupported scheme '{parsed.scheme}'.")
+    host = (parsed.hostname or "").lower().strip()
+    if host not in _ALLOWED_LOOPBACK_HOSTS:
+        raise ValueError(
+            f"Zero-Cloud Guardrail Violation: Host '{host or raw}' is non-loopback."
+        )
+    return raw.rstrip("/")
+
+
+def _load_external_ollama_backend(base_url: str, num_ctx: int = 2048) -> Any:
+    """
+    Attempt to instantiate C:\\JarvisCore\\neural_engine\\ollama_backend.py:OllamaBackend
+    without polluting sys.modules['jarvis_core'] or importing heavy PyTorch packages.
+    Returns None gracefully if unavailable.
+    """
+    backend_file = JARVIS_CORE_DIR / "neural_engine" / "ollama_backend.py"
+    if not backend_file.exists():
+        return None
+    core_dir_str = str(JARVIS_CORE_DIR)
+    inserted = False
+    try:
+        if core_dir_str not in sys.path:
+            sys.path.insert(0, core_dir_str)
+            inserted = True
+        spec = importlib.util.spec_from_file_location("jarviscore_ext_ollama_backend", str(backend_file))
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls = getattr(mod, "OllamaBackend", None)
+        if cls is None:
+            return None
+        return cls(base_url=base_url, default_num_ctx=num_ctx)
+    except Exception as exc:
+        logger.debug(f"[JARVIS-CORE BRIDGE] External OllamaBackend loader skipped ({exc}); using stdlib loopback client.")
+        return None
+    finally:
+        if inserted and core_dir_str in sys.path:
+            try:
+                sys.path.remove(core_dir_str)
+            except ValueError:
+                pass
+
 
 class JarvisCoreBridge:
     """
     Singleton bridge to interface with C:\\JarvisCore.
-    Provides sub-second local reflex inference, multi-persona BPE SLM execution,
-    and real-time endocrine state synchronization via direct PyTorch or isolated RPC worker.
+    Prefers Zero-Cloud local Ollama (`127.0.0.1:11434`) for fluent Thai/English
+    generation across all 8 personas, with optional fallback to legacy PyTorch SLM.
     """
 
     _instance: Optional["JarvisCoreBridge"] = None
@@ -42,7 +121,7 @@ class JarvisCoreBridge:
 
     def __init__(self) -> None:
         self.is_loaded = False
-        self.mode = "uninitialized"  # 'in_process' | 'rpc_worker' | 'uninitialized'
+        self.mode = "uninitialized"  # 'ollama' | 'in_process' | 'rpc_worker' | 'uninitialized'
         self.device = "cpu"
         self.model: Any = None
         self.tokenizer: Any = None
@@ -59,6 +138,15 @@ class JarvisCoreBridge:
         self._loaded_checkpoint_name: Optional[str] = None
         self._worker_proc: Optional[subprocess.Popen] = None
         self._forged_personas: List[str] = []
+        # Local Ollama runtime state
+        self._ollama_url: str = validate_loopback_ollama_url(
+            os.getenv("JARVISCORE_OLLAMA_URL") or os.getenv("JARVIS_OLLAMA_URL") or "http://127.0.0.1:11434"
+        )
+        self._ollama_num_ctx: int = min(max(256, int(os.getenv("JARVISCORE_OLLAMA_NUM_CTX", "2048"))), 4096)
+        self._ollama_backend: Any = None
+        self._ollama_model: Optional[str] = None
+        self._ollama_models: List[Dict[str, Any]] = []
+        self._ollama_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         atexit.register(self.shutdown)
 
     @classmethod
@@ -169,6 +257,232 @@ class JarvisCoreBridge:
     def is_ready(self) -> bool:
         return bool(self.is_loaded)
 
+    def _ollama_request_json(
+        self,
+        method: str,
+        endpoint: str,
+        payload: Optional[Dict[str, Any]] = None,
+        timeout: float = 60.0,
+    ) -> Dict[str, Any]:
+        base = validate_loopback_ollama_url(self._ollama_url)
+        url = f"{base}/{endpoint.lstrip('/')}"
+        data_bytes = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(url=url, data=data_bytes, headers=headers, method=method.upper())
+        with self._ollama_opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return {}
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+
+    def discover_ollama_models(self, timeout: float = 2.0) -> List[Dict[str, Any]]:
+        """Discover locally installed Ollama models via loopback GET /api/tags."""
+        if self._ollama_backend is not None and hasattr(self._ollama_backend, "discover_local_models"):
+            try:
+                models = self._ollama_backend.discover_local_models(timeout=timeout)
+                self._ollama_models = list(models)
+                return self._ollama_models
+            except Exception:
+                pass
+        try:
+            data = self._ollama_request_json("GET", "/api/tags", timeout=timeout)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            self._ollama_models = []
+            return []
+        raw_models = data.get("models", []) if isinstance(data.get("models"), list) else []
+        out: List[Dict[str, Any]] = []
+        for item in raw_models:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or item.get("model") or "").strip()
+            if not name:
+                continue
+            sz = int(item.get("size", 0) or 0)
+            out.append({
+                "name": name,
+                "size_bytes": sz,
+                "size_mb": round(sz / (1024 * 1024), 1) if sz > 0 else 0.0,
+            })
+        self._ollama_models = out
+        return out
+
+    def select_ollama_model(self, models: List[Dict[str, Any]], requested: Optional[str] = None) -> Optional[str]:
+        """Select requested model if installed, else safest compact model for 8 GB RAM."""
+        if not models:
+            return None
+        names = [str(m.get("name") or "").strip() for m in models if m.get("name")]
+        name_map = {n.lower(): n for n in names}
+
+        for candidate in (
+            requested,
+            os.getenv("JARVISCORE_OLLAMA_MODEL"),
+            os.getenv("OLLAMA_MODEL"),
+        ):
+            if not candidate:
+                continue
+            c = candidate.strip()
+            if c.lower() in name_map:
+                return name_map[c.lower()]
+            if f"{c.lower()}:latest" in name_map:
+                return name_map[f"{c.lower()}:latest"]
+
+        for pref in _PREFERRED_COMPACT_MODELS:
+            if pref.lower() in name_map:
+                return name_map[pref.lower()]
+
+        # Pick smallest installed model under safe RAM cap (never auto-select 30B!)
+        safe = [m for m in models if float(m.get("size_mb") or 0.0) <= _AUTO_SELECT_MAX_MODEL_MB]
+        if safe:
+            safe.sort(key=lambda m: float(m.get("size_mb") or 0.0))
+            return str(safe[0]["name"])
+        return None
+
+    def _try_initialize_ollama(self) -> bool:
+        """Connect JarvisCoreBridge to local Ollama daemon on loopback."""
+        try:
+            self._ollama_url = validate_loopback_ollama_url(
+                os.getenv("JARVISCORE_OLLAMA_URL") or os.getenv("JARVIS_OLLAMA_URL") or self._ollama_url
+            )
+        except ValueError as exc:
+            self._init_error = str(exc)
+            logger.warning(f"[JARVIS-CORE OLLAMA] {exc}")
+            return False
+
+        if self._ollama_backend is None:
+            self._ollama_backend = _load_external_ollama_backend(self._ollama_url, self._ollama_num_ctx)
+
+        models = self.discover_ollama_models(timeout=2.5)
+        if not models:
+            return False
+
+        chosen = self.select_ollama_model(models)
+        if not chosen:
+            self._init_error = "No compact Ollama model fits safe auto-selection budget."
+            return False
+
+        self._ollama_model = chosen
+        self._loaded_checkpoint_name = f"ollama:{chosen}"
+        self.mode = "ollama"
+        self.device = "ollama-local"
+        self.block_size = self._ollama_num_ctx
+        self.vocab_size = 0
+        self._forged_personas = self.list_forged_personas() or list(_PERSONA_SYSTEM_PROMPTS.keys())
+        self.is_loaded = True
+        self._init_error = None
+        logger.info(
+            f"[JARVIS-CORE BRIDGE] Connected to Local Ollama backend! "
+            f"(Model: {chosen}, URL: {self._ollama_url}, ExternalBackend: {bool(self._ollama_backend)})"
+        )
+        return True
+
+    def _unload_ollama(self) -> None:
+        tag = self._ollama_model
+        if not tag:
+            return
+        try:
+            if self._ollama_backend is not None and hasattr(self._ollama_backend, "unload"):
+                self._ollama_backend.unload({"ollama_tag": tag, "model": tag})
+            else:
+                self._ollama_request_json(
+                    "POST",
+                    "/api/generate",
+                    payload={"model": tag, "prompt": "", "stream": False, "keep_alive": 0},
+                    timeout=4.0,
+                )
+            logger.info(f"[JARVIS-CORE OLLAMA] Evicted '{tag}' from RAM/VRAM (keep_alive=0)")
+        except Exception as exc:
+            logger.debug(f"[JARVIS-CORE OLLAMA] Non-fatal unload notice: {exc}")
+
+    def _generate_via_ollama(
+        self,
+        prompt: str,
+        *,
+        persona: str = "jarvis",
+        messages: Optional[List[Dict[str, Any]]] = None,
+        max_new_tokens: int = 256,
+        temperature: float = 0.6,
+        keep_alive: Any = "5m",
+    ) -> Dict[str, Any]:
+        if not self._ollama_model and not self._try_initialize_ollama():
+            return {"ok": False, "error": self._init_error or "Local Ollama daemon unavailable"}
+
+        tag = str(self._ollama_model)
+        p_key = (persona or "jarvis").strip().lower()
+        persona_sys = _PERSONA_SYSTEM_PROMPTS.get(p_key, _PERSONA_SYSTEM_PROMPTS["jarvis"])
+        endo_directive = self.get_personality_directive()
+        system_prompt = f"{persona_sys}\n{endo_directive}"
+
+        chat_messages: List[Dict[str, str]] = []
+        if messages:
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role", "")).lower().strip()
+                c = msg.get("content", "")
+                if isinstance(c, list):
+                    c = " ".join(x.get("text", "") for x in c if isinstance(x, dict) and x.get("type") == "text")
+                text = str(c or "").strip()
+                if role in ("user", "assistant") and text:
+                    chat_messages.append({"role": role, "content": text})
+
+        t0 = time.perf_counter()
+        try:
+            if self._ollama_backend is not None and hasattr(self._ollama_backend, "generate"):
+                reply = self._ollama_backend.generate(
+                    {"ollama_tag": tag, "model": tag, "num_ctx": self._ollama_num_ctx},
+                    prompt or (chat_messages[-1]["content"] if chat_messages else "สวัสดี"),
+                    max_new_tokens=max_new_tokens,
+                    temperature=temperature,
+                    system_prompt=system_prompt,
+                    messages=chat_messages or None,
+                    num_ctx=self._ollama_num_ctx,
+                    keep_alive=keep_alive,
+                )
+            else:
+                req_msgs: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}] + chat_messages
+                clean_p = (prompt or "").strip()
+                if clean_p and (not chat_messages or chat_messages[-1]["role"] != "user" or chat_messages[-1]["content"] != clean_p):
+                    req_msgs.append({"role": "user", "content": clean_p})
+                resp = self._ollama_request_json(
+                    "POST",
+                    "/api/chat",
+                    payload={
+                        "model": tag,
+                        "messages": req_msgs,
+                        "stream": False,
+                        "keep_alive": keep_alive,
+                        "options": {
+                            "num_ctx": self._ollama_num_ctx,
+                            "num_predict": max(1, int(max_new_tokens)),
+                            "temperature": max(0.0, float(temperature)),
+                        },
+                    },
+                    timeout=90.0,
+                )
+                msg_obj = resp.get("message")
+                reply = str(msg_obj.get("content", "") if isinstance(msg_obj, dict) else resp.get("response", "")).strip()
+
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return {
+                "ok": bool(reply),
+                "persona": p_key,
+                "content": reply,
+                "thought": "",
+                "engine": "jarviscore_ollama",
+                "backend": "ollama",
+                "ollama_tag": tag,
+                "latency_ms": latency_ms,
+                "actual_checkpoint": f"ollama:{tag}",
+                "uses_shared_checkpoint": False,
+            }
+        except Exception as exc:
+            logger.warning(f"[JARVIS-CORE OLLAMA] Generation failed on '{tag}': {exc}")
+            return {"ok": False, "error": str(exc), "persona": p_key, "engine": "jarviscore_ollama"}
+
     def get_bridge_status(self) -> Dict[str, Any]:
         return {
             "is_loaded": self.is_loaded,
@@ -176,6 +490,9 @@ class JarvisCoreBridge:
             "device": self.device,
             "jarviscore_dir": str(JARVIS_CORE_DIR),
             "jarviscore_exists": JARVIS_CORE_DIR.exists(),
+            "ollama_url": self._ollama_url,
+            "ollama_model": self._ollama_model,
+            "ollama_models": [m.get("name") for m in self._ollama_models],
             "loaded_checkpoint": self._loaded_checkpoint_name,
             "forged_personas": self.list_forged_personas(),
             "rpc_queued": self._rpc_queued,
@@ -186,7 +503,9 @@ class JarvisCoreBridge:
         }
 
     def shutdown(self) -> None:
-        """Gracefully terminates the isolated JarvisCore RPC worker process."""
+        """Gracefully terminates worker process and evicts Ollama model from RAM."""
+        if self.mode == "ollama" and self._ollama_model:
+            self._unload_ollama()
         proc = self._worker_proc
         self._worker_proc = None
         if proc is not None and proc.poll() is None:
@@ -202,10 +521,21 @@ class JarvisCoreBridge:
                     pass
 
     def initialize(self) -> bool:
-        """Connects to JarvisCore via in-process PyTorch or isolated .venv RPC worker."""
+        """Connects to JarvisCore preferring Local Ollama (loopback), with optional PyTorch fallback."""
         with self._load_lock:
             if self.is_loaded:
                 return True
+
+            backend_pref = os.getenv("JARVISCORE_BACKEND", "auto").strip().lower()
+
+            # Path 0: Sovereign Local Ollama Backend (default when backend_pref != 'pytorch')
+            if backend_pref in ("auto", "ollama", "local"):
+                if self._try_initialize_ollama():
+                    return True
+                if backend_pref == "ollama":
+                    self._init_error = self._init_error or f"Local Ollama daemon not reachable at {self._ollama_url}"
+                    logger.warning(f"[JARVIS-CORE BRIDGE] {self._init_error}")
+                    return False
 
             if not JARVIS_CORE_DIR.exists():
                 self._init_error = f"JarvisCore directory not found at {JARVIS_CORE_DIR}"
@@ -319,15 +649,26 @@ class JarvisCoreBridge:
         self,
         persona: str,
         prompt: str,
-        max_new_tokens: int = 64,
+        max_new_tokens: int = 256,
         temperature: float = 0.7,
+        messages: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Generates a response using a specific forged persona checkpoint from C:\\JarvisCore\\models.
-        Returns a structured dictionary with 'ok', 'content', 'thought', 'persona', 'latency_ms'.
+        Generates a response using JarvisCore's active backend:
+        - `ollama` (default): Zero-Cloud local Ollama (`POST /api/chat`) with persona prompt
+        - `rpc_worker` / `in_process`: legacy PyTorch checkpoint fallback
         """
         if not self.is_loaded and not self.initialize():
             return {"ok": False, "error": self._init_error or "JarvisCore bridge not initialized"}
+
+        if self.mode == "ollama":
+            return self._generate_via_ollama(
+                prompt,
+                persona=persona,
+                messages=messages,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+            )
 
         if self.mode == "rpc_worker":
             return self._call_worker_rpc({
@@ -377,6 +718,15 @@ class JarvisCoreBridge:
                 pass
 
         full_prompt = f"{context_prefix}{prompt}"
+
+        if self.mode == "ollama":
+            res = self._generate_via_ollama(
+                full_prompt,
+                persona="jarvis",
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+            )
+            return res.get("content") or None if res.get("ok") else None
 
         if self.mode == "rpc_worker":
             res = self._call_worker_rpc({
@@ -435,7 +785,10 @@ class JarvisCoreBridge:
             "loaded": self.is_loaded,
             "mode": self.mode,
             "device": self.device,
-            "checkpoint": str(CHECKPOINT_PATH),
+            "checkpoint": self._loaded_checkpoint_name or str(CHECKPOINT_PATH),
+            "ollama_url": self._ollama_url,
+            "ollama_model": self._ollama_model,
+            "ollama_models": [m.get("name") for m in self._ollama_models],
             "forged_personas": self.list_forged_personas(),
             "worker_alive": bool(self._worker_proc and self._worker_proc.poll() is None),
             "vocab_size": self.vocab_size,

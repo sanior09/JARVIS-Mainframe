@@ -627,24 +627,26 @@ def call_gemini_fallback(
 def call_ollama_fallback(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict]] = None,
-    model: str = "qwen-uncensored",
+    model: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Last-resort local Ollama fallback when cloud services are unavailable.
-
-    Args:
-        messages: Conversation history.
-        tools:    Tool definitions.
-        model:    Ollama model to use.
-
-    Returns:
-        Dict with 'content' and parsed 'tool_calls', or 'error_message'.
+    Local Ollama engine (100% loopback) via POST /api/chat with compact-model fallback.
     """
+    import ast  # noqa: PLC0415
+    import json  # noqa: PLC0415
+    import re  # noqa: PLC0415
+    import urllib.parse  # noqa: PLC0415
+    import uuid  # noqa: PLC0415
     import requests  # noqa: PLC0415
-    import re
-    import ast
-    import uuid
-    import json
+
+    raw_url = (os.getenv("JARVIS_OLLAMA_URL") or os.getenv("JARVISCORE_OLLAMA_URL") or "http://127.0.0.1:11434").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(raw_url)
+    if (parsed.hostname or "").lower() not in ("127.0.0.1", "localhost", "::1"):
+        return {"error_message": f"Zero-Cloud Guardrail: Blocked non-loopback Ollama URL '{raw_url}'"}
+
+    default_model = os.getenv("OLLAMA_MODEL", "qwen2.5:3b").strip() or "qwen2.5:3b"
+    primary_model = (model or default_model).strip()
+    num_ctx = min(max(256, int(os.getenv("JARVISCORE_OLLAMA_NUM_CTX", "2048"))), 4096)
 
     def _extract_str(m: Any) -> str:
         c = m.get("content", "") if isinstance(m, dict) else getattr(m, "content", "")
@@ -652,29 +654,55 @@ def call_ollama_fallback(
             return " ".join(item.get("text", "") for item in c if isinstance(item, dict) and item.get("type") == "text")
         return str(c) if c is not None else ""
 
-    prompt = "\n".join(_extract_str(m) for m in messages)
-    
+    chat_messages: List[Dict[str, str]] = []
     if tools:
-        prompt = "AVAILABLE TOOLS:\n" + json.dumps(tools, indent=2, ensure_ascii=False) + "\n\nTo use a tool, you MUST output the exact syntax: tools.function_name({\"param\": \"value\"})\n\nConversation:\n" + prompt
+        chat_messages.append({
+            "role": "system",
+            "content": (
+                "AVAILABLE TOOLS:\n"
+                + json.dumps(tools, indent=2, ensure_ascii=False)
+                + '\n\nTo use a tool, output exact syntax: tools.function_name({"param": "value"})'
+            ),
+        })
+    for m in messages:
+        role = (m.get("role", "user") if isinstance(m, dict) else "user").lower().strip()
+        if role not in ("system", "user", "assistant"):
+            role = "user"
+        txt = _extract_str(m).strip()
+        if txt:
+            chat_messages.append({"role": role, "content": txt})
+    if not chat_messages:
+        chat_messages.append({"role": "user", "content": "สวัสดี"})
 
-    models_to_try = [model]
-    if "qwen-uncensored" in model:
-        models_to_try.append("dolphin-llama3:latest")
-    elif "dolphin" in model:
-        models_to_try.append("qwen-uncensored")
+    models_to_try: List[str] = []
+    for cand in (primary_model, default_model, "qwen2.5:3b", "qwen2.5-coder:3b", "qwen2.5-coder:1.5b"):
+        if cand and cand not in models_to_try:
+            models_to_try.append(cand)
 
     last_ollama_err = None
     for target_model in models_to_try:
         try:
-            t_out = 25 if target_model == "qwen-uncensored" else 45
+            t_out = 45 if "7b" not in target_model else 75
             res = requests.post(
-                "http://localhost:11434/api/generate",
-                json={"model": target_model, "prompt": prompt, "stream": False},
+                f"{raw_url}/api/chat",
+                json={
+                    "model": target_model,
+                    "messages": chat_messages,
+                    "stream": False,
+                    "options": {"num_ctx": num_ctx},
+                },
                 timeout=t_out,
+                proxies={"http": None, "https": None},
             )
             if res.status_code == 200:
-                ans_text = res.json().get("response", "[OLLAMA] พร้อมรับใช้ครับเจ้านาย")
-                
+                payload = res.json()
+                msg_obj = payload.get("message")
+                ans_text = (
+                    msg_obj.get("content", "")
+                    if isinstance(msg_obj, dict)
+                    else payload.get("response", "[OLLAMA] พร้อมรับใช้ครับเจ้านาย")
+                )
+
                 raw_tool_calls = []
                 for hallucinated_match in re.finditer(r"tools\.([a-zA-Z0-9_]+)\((.*?)\)", ans_text, re.DOTALL):
                     func_name = hallucinated_match.group(1)
@@ -685,33 +713,32 @@ def call_ollama_fallback(
                         if mock_call.args and isinstance(mock_call.args[0], ast.Dict):
                             args_dict = ast.literal_eval(mock_call.args[0])
                         else:
-                            for kw in mock_call.keywords: # type: ignore
+                            for kw in mock_call.keywords:  # type: ignore
                                 if isinstance(kw.value, ast.Constant):
                                     args_dict[kw.arg] = kw.value.value
                     except Exception:
                         continue
-                        
+
                     if args_dict:
                         raw_tool_calls.append({
                             "id": f"call_{uuid.uuid4().hex[:8]}",
                             "type": "function",
                             "function": {
                                 "name": func_name,
-                                "arguments": json.dumps(args_dict, ensure_ascii=False)
-                            }
+                                "arguments": json.dumps(args_dict, ensure_ascii=False),
+                            },
                         })
                         ans_text = ans_text.replace(hallucinated_match.group(0), f"⚡ (กำลังใช้เครื่องมือ: {func_name})")
-                
+
                 try:
                     from modules.ai_quota_tracker import record_call
                     record_call("ollama")
                 except Exception:
                     pass
                 return {"content": ans_text.strip(), "tool_calls": raw_tool_calls}
-            else:
-                last_ollama_err = f"Ollama HTTP {res.status_code} on {target_model}"
-                logger.warning(f"[OLLAMA RETRY] {target_model} returned {res.status_code}. Trying fallback...")
-                continue
+            last_ollama_err = f"Ollama HTTP {res.status_code} on {target_model}"
+            logger.warning(f"[OLLAMA RETRY] {target_model} returned {res.status_code}. Trying fallback...")
+            continue
         except requests.exceptions.RequestException as e:
             last_ollama_err = f"Ollama connection failed on {target_model}: {e}"
             logger.warning(f"[OLLAMA RETRY] {target_model} failed ({e}). Falling back to next local model...")
@@ -838,9 +865,10 @@ def _try_reflex_slm(query: str) -> Optional[Dict[str, Any]]:
     # Fallback to local Ollama fast model if running offline
     try:
         resp = requests.post(
-            "http://localhost:11434/api/generate",
-            json={"model": os.getenv("OLLAMA_FAST_MODEL", "qwen:4b"), "prompt": f"You are JARVIS. ตอบสั้นๆ เป็นภาษาไทย 1 ประโยค: {query}", "stream": False},
+            "http://127.0.0.1:11434/api/generate",
+            json={"model": os.getenv("OLLAMA_FAST_MODEL", "qwen2.5:3b"), "prompt": f"You are JARVIS. ตอบสั้นๆ เป็นภาษาไทย 1 ประโยค: {query}", "stream": False},
             timeout=1.5,
+            proxies={"http": None, "https": None},
         )
         if resp.status_code == 200:
             ans = resp.json().get("response", "")
@@ -1061,16 +1089,17 @@ def call_nachapol_core(
                 set_active_model("ollama")
                 return {"content": "ระบบสลับไปใช้ Local AI โมเดล Dolphin Llama3 เรียบร้อยแล้วครับเจ้านาย (ตอบไว ไร้เซ็นเซอร์ กินแรมน้อย)", "tool_calls": []}
 
-            is_qwen_target = any(k in query_lower for k in ["qwen-uncensored", "qwen uncensored", "qwen 27b", "qwen", "เควน", "คิวเวน"])
+            is_qwen_target = any(k in query_lower for k in ["qwen-uncensored", "qwen uncensored", "qwen2.5", "qwen", "เควน", "คิวเวน"])
             if is_qwen_target and is_switch_action:
-                os.environ["OLLAMA_MODEL"] = "qwen-uncensored"
+                chosen_qwen = "qwen-uncensored:latest" if "uncensored" in query_lower else os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
+                os.environ["OLLAMA_MODEL"] = chosen_qwen
                 set_active_model("ollama")
-                return {"content": "ระบบสลับไปใช้ Local AI โมเดล Qwen-Uncensored (27B) เรียบร้อยแล้วครับเจ้านาย (ฉลาดลึกรอบด้าน หากโหลดช้าจะ Fallback สู่ Dolphin อัตโนมัติ)", "tool_calls": []}
+                return {"content": f"ระบบสลับไปใช้ Local AI โมเดล {chosen_qwen} เรียบร้อยแล้วครับเจ้านาย", "tool_calls": []}
 
             is_local_target = any(k in query_lower for k in ["ollama", "โอลามา", "local", "โลคอล", "ในเครื่อง", "ออฟไลน์"])
             if is_local_target and is_switch_action:
                 set_active_model("ollama")
-                return {"content": f"ระบบสลับไปใช้ Local AI (Ollama: {os.getenv('OLLAMA_MODEL', 'qwen-uncensored')}) เป็นแกนประมวลผลหลักเรียบร้อยแล้วครับเจ้านาย", "tool_calls": []}
+                return {"content": f"ระบบสลับไปใช้ Local AI (Ollama: {os.getenv('OLLAMA_MODEL', 'qwen2.5:3b')}) เป็นแกนประมวลผลหลักเรียบร้อยแล้วครับเจ้านาย", "tool_calls": []}
 
             # 4.5 ถามถึงหรือขอสลับไปใช้ JarvisCore
             is_jarviscore_target = any(k in query_lower for k in ["jarviscore", "จาร์วิสคอร์", "สมองตัวเอง", "สมองคอร์", "jarvis_native_slm"])
@@ -1078,12 +1107,17 @@ def call_nachapol_core(
                 set_active_model("jarviscore")
                 try:
                     from modules.jarvis_slm_bridge import get_jarviscore_bridge
-                    personas = get_jarviscore_bridge().list_forged_personas()
+                    bridge = get_jarviscore_bridge()
+                    bridge.initialize()
+                    st = bridge.get_bridge_status()
+                    personas = st.get("forged_personas") or []
                     persona_str = ", ".join(p.upper() for p in personas) if personas else "J.A.R.V.I.S."
+                    backend_info = f"Local Ollama: {st.get('ollama_model')}" if st.get("mode") == "ollama" else st.get("mode")
                 except Exception:
                     persona_str = "J.A.R.V.I.S."
+                    backend_info = "Local Ollama"
                 return {
-                    "content": f"รับทราบครับเจ้านาย! ระบบสลับแกนประมวลผลหลักสู่โหมด JarvisCore Native SLM (ออฟไลน์ 100% Zero-Cloud) พร้อมขุนพลสมองกลในเครื่องครบชุด: {persona_str} เรียบร้อยแล้วครับ",
+                    "content": f"รับทราบครับเจ้านาย! ระบบสลับแกนประมวลผลหลักสู่โหมด JarvisCore ({backend_info}, Zero-Cloud 100%) พร้อมบุคลิกครบชุด: {persona_str} เรียบร้อยแล้วครับ",
                     "tool_calls": []
                 }
 
@@ -1224,7 +1258,7 @@ def call_nachapol_core(
         is_offensive_cyber = is_dark_mode and not is_defensive
 
         def _run_ollama():
-            target_model = "qwen-uncensored" if is_offensive_cyber else os.getenv("OLLAMA_MODEL", "qwen-uncensored")
+            target_model = "qwen-uncensored:latest" if is_offensive_cyber else os.getenv("OLLAMA_MODEL", "qwen2.5:3b")
             result = call_ollama_fallback(messages, tools=tools, model=target_model)
             if "error_message" in result:
                 raise ConnectionError(result.get("error_message", "Ollama failed"))
@@ -1242,20 +1276,26 @@ def call_nachapol_core(
                     c = m.get("content", "")
                     prompt_text = " ".join(x.get("text", "") for x in c if isinstance(x, dict)) if isinstance(c, list) else str(c)
                     break
-            res = bridge.generate_persona_response(persona=target_persona, prompt=prompt_text or "สวัสดี", max_new_tokens=64)
+            max_toks = 256 if bridge.mode in ("ollama", "uninitialized") else 64
+            res = bridge.generate_persona_response(
+                persona=target_persona,
+                prompt=prompt_text or "สวัสดี",
+                max_new_tokens=max_toks,
+                messages=messages,
+            )
             if not res.get("ok"):
-                raise ConnectionError(res.get("error", "JarvisCore SLM failed"))
+                raise ConnectionError(res.get("error", "JarvisCore local engine failed"))
             content = res.get("content", "").strip()
             thought = res.get("thought", "").strip()
             if thought:
                 content = f"[Thoughts: {thought}]\n{content}" if content else thought
-            return {"content": content or "[JarvisCore SLM: Empty output]", "tool_calls": []}
+            return {"content": content or "[JarvisCore: Empty output]", "tool_calls": []}
 
         engines = {
             "groq": ("Groq", _run_groq),
             "gemini": ("Gemini", _run_gemini),
             "ollama": ("Ollama", _run_ollama),
-            "jarviscore": ("JarvisCore Native SLM", _run_jarviscore),
+            "jarviscore": ("JarvisCore (Local Ollama)", _run_jarviscore),
         }
 
         # Build fallback sequence based on active model engine
