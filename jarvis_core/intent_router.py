@@ -88,9 +88,20 @@ _KEYWORD_TOOL_MAPPING: Dict[str, List[str]] = {
     "ของชิ้นนี้": ["deep_product_research"],
     "อันนี้คืออะไร": ["deep_product_research", "vision_hud_command"],
 
-    # หน้าจอ เมาส์ คีย์บอร์ด และ GUI Control
-    "หน้าจอ": ["take_screenshot", "analyze_desktop_screen_operation", "gui_get_screen_info", "analyze_hud_object"],
-    "จอ": ["take_screenshot", "gui_get_screen_info"],
+    # หน้าจอ เมาส์ คีย์บอร์ด และ GUI Control / Skydive Hybrid Desktop Copilot
+    "หน้าจอ": ["desktop_copilot", "take_screenshot", "analyze_desktop_screen_operation", "gui_get_screen_info", "analyze_hud_object"],
+    "จอ": ["desktop_copilot", "take_screenshot", "gui_get_screen_info"],
+    "ชี้ให้": ["desktop_copilot"],
+    "ชี้เป้า": ["desktop_copilot"],
+    "อยู่ตรงไหน": ["desktop_copilot"],
+    "กดตรงไหน": ["desktop_copilot"],
+    "คลิกตรงไหน": ["desktop_copilot"],
+    "วงให้": ["desktop_copilot"],
+    "วงกลมให้": ["desktop_copilot"],
+    "สอนกด": ["desktop_copilot"],
+    "ล้างวง": ["desktop_copilot"],
+    "show me": ["desktop_copilot"],
+    "skydive": ["desktop_copilot"],
     "แคป": ["take_screenshot"],
     "แคปจอ": ["take_screenshot"],
     "screenshot": ["take_screenshot"],
@@ -526,9 +537,10 @@ _STRICT_ACTION_KEYWORDS = (
     # แอ็กชันหลักและการค้นหา
     "เปิด", "ปิด", "ค้นหา", "ค้น", "สืบค้น", "กูเกิ้ล", "google", "เสิร์ช", "search",
     "wiki", "วิกิ", "wikipedia", "เช็ค", "ตรวจ", "ตรวจสอบ",
-    # ROSE Native HUD & Deep Product Intel
+    # ROSE Native HUD, Skydive Hybrid Copilot & Deep Product Intel
     "กางข้อมูล", "กางการ์ด", "แสดงการ์ด", "ปิดการ์ด", "เคลียร์การ์ด", "research wall",
     "ค้นลึก", "รีวิวสินค้า", "รีวิว", "วงวัตถุ", "ไฮไลท์", "highlight", "ตีกรอบ",
+    "ชี้ให้", "ชี้เป้า", "อยู่ตรงไหน", "กดตรงไหน", "คลิกตรงไหน", "วงให้", "สอนกด", "ล้างวง", "show me", "skydive",
     # รูปภาพ กล้อง และการมองเห็นหน้าจอ
     "รูป", "ภาพ", "รูปภาพ", "วาด", "วาดรูป", "วาดภาพ", "สร้างรูป", "สร้างภาพ", "เสกรูป",
     "หารูป", "ขอรูป", "ดูรูป", "image", "photo", "picture", "วอลเปเปอร์", "wallpaper",

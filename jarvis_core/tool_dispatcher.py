@@ -158,6 +158,23 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
             else:
                 return f"Unknown computer action: {action}"
 
+    elif name == "desktop_copilot":
+        from jarvis_core.desktop_copilot import run_hybrid_desktop_copilot
+        from modules.jarvis_screen_takeover import clear_desktop_annotations, hide_virtual_pointer
+        mode = str(args.get("mode") or "auto").strip().lower()
+        goal = str(args.get("goal") or "").strip()
+        if mode == "clear" or any(k in goal.lower() for k in ("ล้างวง", "ลบวง", "clear annotation")):
+            clear_desktop_annotations()
+            hide_virtual_pointer()
+            return "ล้างวงกลมและคำแนะนำบนหน้าจอเรียบร้อยแล้วครับท่าน"
+        active_title = ""
+        try:
+            aw = get_computer_agent().get_active_window()
+            active_title = aw.title if aw else ""
+        except Exception:
+            pass
+        return run_hybrid_desktop_copilot(goal=goal, mode=mode, active_window_title=active_title)
+
     elif name == "get_screen_info" or name == "gui_get_screen_info":
         with GUI_ACTION_LOCK:
             agent = get_computer_agent()

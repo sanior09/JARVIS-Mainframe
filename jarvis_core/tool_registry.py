@@ -1330,6 +1330,28 @@ TOOLS_DEFINITION = [
                 "required": ["url"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_copilot",
+            "description": "โหมด Skydive Hybrid Desktop Copilot: มองหน้าจอจริงแล้วเลือกอัตโนมัติว่าจะ (1) คุมจอ/คลิกให้เองเมื่องานปลอดภัย หรือ (2) วาดวงกลม ลูกศร ป้ายเลขขั้นตอน และคำแนะนำทับหน้าจอ (Show-Me Click-Through Overlay) เพื่อให้เจ้านายกดเองเมื่องานมีความเสี่ยง คลุมเครือ หรือเจ้านายสั่งให้ชี้เป้า",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {
+                        "type": "string",
+                        "description": "ปุ่ม ตำแหน่ง หรือสิ่งที่ต้องการให้กด/ชี้ เช่น 'ปุ่ม Settings', 'ปุ่มส่งอีเมลอยู่ตรงไหน', 'ล้างวงกลมบนจอ'"
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["auto", "show_me", "takeover", "clear"],
+                        "description": "auto = ตัดสินใจเอง (ปลอดภัยก็กดให้ เสี่ยง/ไม่ชัดก็วงให้กด), show_me = วงชี้เป้าอย่างเดียว, takeover = คุมจอคลิกให้, clear = ล้างวงบนจอ"
+                    }
+                },
+                "required": ["goal"]
+            }
+        }
     }
 ]
 

@@ -56,7 +56,10 @@ def test_core_files_compile():
         os.path.join("jarvis_core", "smarthome_telemetry.py"),
         os.path.join("jarvis_core", "cognitive", "knowledge_graph.py"),
         os.path.join("jarvis_core", "cognitive", "thought_engine.py"),
+        os.path.join("jarvis_core", "desktop_copilot.py"),
         os.path.join("modules", "jarvis_slm_bridge.py"),
+        os.path.join("modules", "jarvis_screen_takeover.py"),
+        os.path.join("modules", "jarvis_screen_takeover_overlay.py"),
     ]
     for rel in targets:
         full = os.path.join(ROOT_DIR, rel)
@@ -734,3 +737,87 @@ def test_jarviscore_ollama_bridge_and_router_loopback():
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_skydive_hybrid_desktop_copilot_and_diff_watcher():
+    from PIL import Image, ImageDraw
+    from jarvis_core import desktop_copilot, intent_router
+    from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+    # 1. Dual-mode safety & UX policy
+    assert desktop_copilot.decide_action_mode("เปิดปุ่ม Settings")[0] == "takeover"
+    assert desktop_copilot.decide_action_mode("ปุ่ม Settings อยู่ตรงไหน")[0] == "show_me"
+    assert desktop_copilot.decide_action_mode("ลบไฟล์ทั้งหมดถาวร", requested_mode="takeover")[0] == "show_me"
+    assert desktop_copilot.decide_action_mode("Click OK", active_window_title="User Account Control")[0] == "show_me"
+    assert desktop_copilot.decide_action_mode("กดปุ่ม Submit", confidence=0.40)[0] == "show_me"
+
+    # 2. Hybrid execution: takeover -> fallback to show_me on click failure -> risky never clicks
+    clicks, shown, ptrs = [], [], []
+
+    def _vision(_b64, q):
+        return [{"label": q, "note": "กดตรงนี้ครับ", "box_norm": [200, 300, 300, 500], "shape": "circle", "confidence": 0.92}]
+
+    res_ok = desktop_copilot.run_hybrid_desktop_copilot(
+        "ปุ่ม Settings",
+        image_base64="ZmFrZQ==",
+        vision_fn=_vision,
+        click_fn=lambda x, y: clicks.append((x, y)) or True,
+        annotate_fn=lambda items, b: shown.append((items, b)) or True,
+        pointer_fn=lambda x, y, l: ptrs.append((x, y, l)) or True,
+    )
+    assert res_ok["mode_used"] == "takeover" and len(clicks) == 1 and len(ptrs) == 1
+
+    # Click fails -> degrades seamlessly to Show-Me circle overlay
+    res_fb = desktop_copilot.run_hybrid_desktop_copilot(
+        "ปุ่ม Settings",
+        image_base64="ZmFrZQ==",
+        vision_fn=_vision,
+        click_fn=lambda _x, _y: False,
+        annotate_fn=lambda items, b: shown.append((items, b)) or True,
+        pointer_fn=lambda x, y, l: ptrs.append((x, y, l)) or True,
+    )
+    assert res_fb["mode_used"] == "show_me" and res_fb["overlay_shown"] is True
+
+    # Risky delete command -> NEVER clicks even with takeover requested
+    clicks.clear()
+    res_risk = desktop_copilot.run_hybrid_desktop_copilot(
+        "ลบไฟล์ถาวร",
+        mode="takeover",
+        image_base64="ZmFrZQ==",
+        vision_fn=_vision,
+        click_fn=lambda x, y: clicks.append((x, y)) or True,
+        annotate_fn=lambda items, b: shown.append((items, b)) or True,
+        pointer_fn=lambda x, y, l: ptrs.append((x, y, l)) or True,
+    )
+    assert res_risk["mode_used"] == "show_me" and clicks == []
+
+    # 3. Lightweight Frame-Diff Watcher
+    watcher = desktop_copilot.DesktopFrameDiffWatcher(threshold=0.02)
+    img1 = Image.new("RGB", (320, 180), (10, 10, 10))
+    img2 = Image.new("RGB", (320, 180), (10, 10, 10))
+    img3 = Image.new("RGB", (320, 180), (10, 10, 10))
+    ImageDraw.Draw(img3).rectangle([200, 100, 300, 170], fill=(240, 240, 240))
+    assert watcher.check_changed(img1)["changed"] is True  # initial baseline
+    assert watcher.check_changed(img2)["changed"] is False
+    d3 = watcher.check_changed(img3)
+    assert d3["changed"] is True and d3["dirty_bbox_norm"] is not None
+
+    # 4. Double-Esc & mouse override + steering queue
+    ov = desktop_copilot.OverrideMonitor(double_esc_window=0.45, mouse_jitter_px=50)
+    assert ov.check_double_esc(True, now=1.0) is False
+    ov.check_double_esc(False, now=1.1)
+    assert ov.check_double_esc(True, now=1.3) is True
+    ov.note_agent_cursor(500, 500)
+    assert ov.check_user_mouse_override((510, 515)) is False
+    assert ov.check_user_mouse_override((620, 500)) is True
+
+    desktop_copilot.clear_override()
+    desktop_copilot.steer_copilot("หยุดก่อน")
+    assert desktop_copilot.is_override_triggered() is True
+    assert "หยุดก่อน" in desktop_copilot.consume_steering()
+    desktop_copilot.clear_override()
+
+    # 5. Intent Router wiring
+    routed = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("ปุ่มตั้งค่าอยู่ตรงไหน", TOOLS_DEFINITION)}
+    assert "desktop_copilot" in routed
+    assert intent_router.analyze_system_1_routing("ปุ่มตั้งค่าอยู่ตรงไหน") is False

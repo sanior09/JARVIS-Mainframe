@@ -39,6 +39,8 @@ def _send_ipc_message(command: str, argument: str = "", timeout_ms: int = 400) -
             msg = f"{command}|{argument}\n" if argument else f"{command}\n"
             sock.write(msg.encode("utf-8"))
             sock.waitForBytesWritten(timeout_ms)
+            # Wait briefly for server ACK so back-to-back IPC calls never drop on Windows pipes
+            sock.waitForReadyRead(timeout_ms)
             sock.disconnectFromServer()
             return True
         return False
@@ -149,6 +151,45 @@ def flash_screen_takeover(action_text: str = "J.A.R.V.I.S. Command", duration_se
         except Exception as e:
             logger.debug(f"[TAKEOVER FLASH] Error: {e}")
     threading.Thread(target=_worker, daemon=True).start()
+
+
+def show_desktop_annotations(
+    annotations: list,
+    banner_text: str = "",
+    auto_clear_sec: float = 12.0,
+) -> bool:
+    """
+    Display Skydive-style Show-Me glowing circles, tactical boxes, arrows,
+    numbered step badges, and callout notes directly over any desktop app.
+    Click-through: never blocks the user's mouse or keyboard!
+    """
+    ensure_overlay_running()
+    payload = json.dumps(
+        {
+            "annotations": list(annotations or []),
+            "banner": str(banner_text or ""),
+            "auto_clear_sec": float(auto_clear_sec),
+        },
+        ensure_ascii=False,
+    )
+    return _send_ipc_message("ANNOTATE", payload, timeout_ms=700)
+
+
+def clear_desktop_annotations() -> bool:
+    """Clear all Show-Me circles/arrows/callout notes from the screen."""
+    return _send_ipc_message("CLEAR_ANNOTATIONS", timeout_ms=400)
+
+
+def move_virtual_pointer(x: int, y: int, label: str = "J.A.R.V.I.S.") -> bool:
+    """Move/show J.A.R.V.I.S.'s virtual AI cursor pointer overlay during takeover."""
+    ensure_overlay_running()
+    clean_lbl = str(label or "J.A.R.V.I.S.").replace(",", " ").replace("|", " ")[:26]
+    return _send_ipc_message("POINTER", f"{int(x)},{int(y)},{clean_lbl}", timeout_ms=400)
+
+
+def hide_virtual_pointer() -> bool:
+    """Hide J.A.R.V.I.S.'s virtual AI cursor pointer overlay."""
+    return _send_ipc_message("HIDE_POINTER", timeout_ms=400)
 
 
 def is_screen_takeover_stopped() -> bool:

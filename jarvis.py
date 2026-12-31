@@ -6353,6 +6353,7 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "update_user_profile": lambda a: update_user_profile(a.get("key"), a.get("value")),
         "generate_image": lambda a: generate_image_operation(a.get("prompt")),
         "vision_hud_command": lambda a: _exec_vision_hud_tool(a),
+        "desktop_copilot": lambda a: _exec_desktop_copilot_tool(a),
         "pull_research_wall": lambda a: _exec_pull_research_wall_tool(a),
         "deep_product_research": lambda a: _exec_deep_product_research_tool(a),
         "close_research_wall": lambda a: _exec_close_research_wall_tool(),
@@ -6958,6 +6959,34 @@ def _exec_pull_research_wall_tool(args: dict) -> str:
         return msg
     except Exception as e:
         return f"ไม่สามารถดึง Research Wall ได้: {e}"
+
+
+def _exec_desktop_copilot_tool(args: dict) -> str:
+    from jarvis_core.desktop_copilot import run_hybrid_desktop_copilot
+    from modules.jarvis_screen_takeover import clear_desktop_annotations, hide_virtual_pointer
+    from modules.native_hud_windows import notify_island
+
+    mode = str(args.get("mode") or "auto").strip().lower()
+    goal = str(args.get("goal") or "").strip()
+    if mode == "clear" or any(k in goal.lower() for k in ("ล้างวง", "ลบวง", "clear annotation", "clear screen")):
+        clear_desktop_annotations()
+        hide_virtual_pointer()
+        return "ล้างวงกลมและคำแนะนำบนหน้าจอเรียบร้อยแล้วครับท่าน"
+    try:
+        active_title = ""
+        try:
+            from jarvis_core.automation_agent import get_computer_agent
+            aw = get_computer_agent().get_active_window()
+            active_title = aw.title if aw else ""
+        except Exception:
+            pass
+        res = run_hybrid_desktop_copilot(goal=goal, mode=mode, active_window_title=active_title)
+        msg = res.get("message") or f"ดำเนินการ '{goal}' แล้วครับ"
+        icon = "👆" if res.get("mode_used") == "show_me" else "🖱️"
+        notify_island("Desktop Copilot", msg, icon=icon)
+        return msg
+    except Exception as exc:
+        return f"โหมด Desktop Copilot ขัดข้อง: {exc}"
 
 
 def _exec_deep_product_research_tool(args: dict) -> str:
