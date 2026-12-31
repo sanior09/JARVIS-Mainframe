@@ -175,6 +175,33 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
             pass
         return run_hybrid_desktop_copilot(goal=goal, mode=mode, active_window_title=active_title)
 
+    elif name == "analyze_video_file":
+        from jarvis_core.video_intel import analyze_video_file
+        return analyze_video_file(
+            args.get("file_path", ""),
+            args.get("question", "สรุปเนื้อหาสำคัญ เหตุการณ์ตามลำดับเวลา และสิ่งที่ได้ยินในวิดีโอนี้เป็นภาษาไทยแบบกระชับครับ"),
+        )
+
+    elif name == "live_video_stream":
+        from jarvis_core.video_intel import (
+            ask_live_video_stream,
+            get_live_video_stream_status,
+            start_live_video_stream,
+            stop_live_video_stream,
+        )
+        act = str(args.get("action") or "status").lower()
+        if act == "start":
+            return start_live_video_stream(
+                source=str(args.get("source") or "screen"),
+                fps=float(args.get("fps") or 1.0),
+            )
+        if act == "stop":
+            return stop_live_video_stream()
+        if act == "ask":
+            ok = ask_live_video_stream(str(args.get("question") or ""))
+            return {"ok": ok, "status": get_live_video_stream_status()}
+        return get_live_video_stream_status()
+
     elif name == "get_screen_info" or name == "gui_get_screen_info":
         with GUI_ACTION_LOCK:
             agent = get_computer_agent()

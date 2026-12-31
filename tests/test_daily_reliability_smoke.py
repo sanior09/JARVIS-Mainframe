@@ -57,6 +57,7 @@ def test_core_files_compile():
         os.path.join("jarvis_core", "cognitive", "knowledge_graph.py"),
         os.path.join("jarvis_core", "cognitive", "thought_engine.py"),
         os.path.join("jarvis_core", "desktop_copilot.py"),
+        os.path.join("jarvis_core", "video_intel.py"),
         os.path.join("modules", "jarvis_slm_bridge.py"),
         os.path.join("modules", "jarvis_screen_takeover.py"),
         os.path.join("modules", "jarvis_screen_takeover_overlay.py"),
@@ -821,3 +822,76 @@ def test_skydive_hybrid_desktop_copilot_and_diff_watcher():
     routed = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("ปุ่มตั้งค่าอยู่ตรงไหน", TOOLS_DEFINITION)}
     assert "desktop_copilot" in routed
     assert intent_router.analyze_system_1_routing("ปุ่มตั้งค่าอยู่ตรงไหน") is False
+
+
+def test_native_video_intel_files_api_and_live_stream_contract():
+    from types import SimpleNamespace
+    from jarvis_core import intent_router, video_intel
+    from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+    calls = {"upload": [], "get": 0, "delete": [], "gen": []}
+
+    class _FakeFiles:
+        def upload(self, file):
+            calls["upload"].append(file)
+            return SimpleNamespace(name="files/vid_123", state=SimpleNamespace(name="PROCESSING"))
+
+        def get(self, name):
+            calls["get"] += 1
+            return SimpleNamespace(name=name, state=SimpleNamespace(name="ACTIVE"))
+
+        def delete(self, name):
+            calls["delete"].append(name)
+
+    class _FakeModels:
+        def generate_content(self, model, contents):
+            calls["gen"].append((model, contents))
+            return SimpleNamespace(text="สรุปคลิป: พบการใช้งานบอร์ด ESP32 ครับท่าน")
+
+    fake_client = SimpleNamespace(files=_FakeFiles(), models=_FakeModels())
+
+    with tempfile.TemporaryDirectory() as td:
+        mp4 = os.path.join(td, "sample.mp4")
+        with open(mp4, "wb") as f:
+            f.write(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 128)
+
+        res = video_intel.analyze_video_file(
+            mp4,
+            "ในคลิปมีอะไร",
+            poll_interval_sec=0.01,
+            client=fake_client,
+        )
+        assert res["status"] == "ok"
+        assert res["mode"] == "native_files_api"
+        assert res["deleted_remote"] is True
+        assert "ESP32" in res["answer"]
+        assert calls["upload"] == [mp4]
+        assert calls["get"] == 1
+        assert calls["delete"] == ["files/vid_123"]
+
+        # Unsupported extension guard
+        bad_ext = os.path.join(td, "notes.txt")
+        with open(bad_ext, "w", encoding="utf-8") as f:
+            f.write("not a video")
+        with pytest.raises(ValueError, match="ไม่รองรับนามสกุล"):
+            video_intel.analyze_video_file(bad_ext, client=fake_client)
+
+    # Realtime Gemini Live video chunk schema (realtimeInput.video — mediaChunks is deprecated)
+    chunk = video_intel.build_realtime_video_chunk("data:image/jpeg;base64,QUJD")
+    vid = chunk["realtimeInput"]["video"]
+    assert vid["mimeType"] == "image/jpeg" and vid["data"] == "QUJD"
+
+    # Session clamps FPS safely & defaults to tuned model/voice/temp
+    sess = video_intel.LiveVideoStreamSession(source="screen", fps=99.0)
+    assert sess.fps == 2.0
+    st = sess.get_status()
+    assert st["running"] is False and st["source"] == "screen"
+    assert "live" in st["model"].lower()
+
+    # Router wiring
+    r_vid = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("วิเคราะห์วิดีโอนี้ให้หน่อย", TOOLS_DEFINITION)}
+    r_live = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("สตรีมจอสดให้หน่อย", TOOLS_DEFINITION)}
+    assert "analyze_video_file" in r_vid
+    assert "live_video_stream" in r_live
+    assert intent_router.analyze_system_1_routing("วิเคราะห์วิดีโอนี้ให้หน่อย") is False
+    assert intent_router.analyze_system_1_routing("สตรีมจอสดให้หน่อย") is False

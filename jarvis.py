@@ -6354,6 +6354,8 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "generate_image": lambda a: generate_image_operation(a.get("prompt")),
         "vision_hud_command": lambda a: _exec_vision_hud_tool(a),
         "desktop_copilot": lambda a: _exec_desktop_copilot_tool(a),
+        "analyze_video_file": lambda a: _exec_analyze_video_file_tool(a),
+        "live_video_stream": lambda a: _exec_live_video_stream_tool(a),
         "pull_research_wall": lambda a: _exec_pull_research_wall_tool(a),
         "deep_product_research": lambda a: _exec_deep_product_research_tool(a),
         "close_research_wall": lambda a: _exec_close_research_wall_tool(),
@@ -6987,6 +6989,52 @@ def _exec_desktop_copilot_tool(args: dict) -> str:
         return msg
     except Exception as exc:
         return f"โหมด Desktop Copilot ขัดข้อง: {exc}"
+
+
+def _exec_analyze_video_file_tool(args: dict) -> str:
+    from jarvis_core.video_intel import analyze_video_file
+    from modules.native_hud_windows import notify_island
+    try:
+        res = analyze_video_file(
+            file_path=str(args.get("file_path") or ""),
+            question=str(args.get("question") or "สรุปเนื้อหาสำคัญ เหตุการณ์ตามลำดับเวลา และสิ่งที่ได้ยินในวิดีโอนี้เป็นภาษาไทยแบบกระชับครับ"),
+        )
+        notify_island("Video Intel", f"วิเคราะห์คลิป '{res['file_name']}' เสร็จแล้ว ({res['elapsed_sec']}s)", icon="🎬")
+        return res["answer"] or "วิเคราะห์วิดีโอเสร็จสิ้นครับท่าน"
+    except Exception as exc:
+        return f"วิเคราะห์ไฟล์วิดีโอไม่สำเร็จ: {exc}"
+
+
+def _exec_live_video_stream_tool(args: dict) -> str:
+    from jarvis_core.video_intel import (
+        ask_live_video_stream,
+        get_live_video_stream_status,
+        start_live_video_stream,
+        stop_live_video_stream,
+    )
+    from modules.native_hud_windows import notify_island
+    act = str(args.get("action") or "status").lower()
+    try:
+        if act == "start":
+            src = str(args.get("source") or "screen")
+            fps = float(args.get("fps") or 1.0)
+            st = start_live_video_stream(
+                source=src,
+                fps=fps,
+                on_reply=lambda txt: notify_island("Live Video", txt[:120], icon="📡"),
+            )
+            return f"เปิดสตรีมวิดีโอสด ({st['source']} @ {st['fps']} FPS → {st['model']}) เรียบร้อยครับท่าน"
+        if act == "stop":
+            st = stop_live_video_stream()
+            return f"หยุดสตรีมวิดีโอสดเรียบร้อย (ส่ง {st['frames_sent']} เฟรม / ข้ามเฟรมซ้ำ {st['frames_skipped']} เฟรมครับ)"
+        if act == "ask":
+            q = str(args.get("question") or "").strip()
+            if not ask_live_video_stream(q):
+                return "ยังไม่ได้เปิดสตรีมวิดีโอสดครับท่าน สั่ง 'สตรีมจอสด' เพื่อเริ่มได้เลยครับ"
+            return f"ส่งคำถามเข้าสตรีมวิดีโอสดแล้วครับ: {q}"
+        return json.dumps(get_live_video_stream_status(), ensure_ascii=False)
+    except Exception as exc:
+        return f"ระบบสตรีมวิดีโอสดขัดข้อง: {exc}"
 
 
 def _exec_deep_product_research_tool(args: dict) -> str:

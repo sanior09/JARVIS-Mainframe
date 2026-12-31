@@ -1352,6 +1352,58 @@ TOOLS_DEFINITION = [
                 "required": ["goal"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "analyze_video_file",
+            "description": "วิเคราะห์ไฟล์วิดีโอ (.mp4, .mov, .webm, .mkv, .avi) แบบ Native ทั้งภาพ เสียง และไทม์ไลน์ผ่าน Gemini Files API โดยไม่ต้องแคปทีละเฟรม แล้วลบสำเนาบนคลาวด์ออกทันทีหลังตอบเสร็จ",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "file_path": {
+                        "type": "string",
+                        "description": "พาธเต็มของไฟล์วิดีโอ เช่น 'C:\\Users\\sanio\\Videos\\demo.mp4'"
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "คำถามหรือสิ่งที่ต้องการให้สรุป/วิเคราะห์จากคลิปวิดีโอ"
+                    }
+                },
+                "required": ["file_path"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "live_video_stream",
+            "description": "ควบคุมสตรีมวิดีโอสดต่อเนื่องแบบ Skydive (หน้าจอหรือกล้อง) เข้า Gemini Live WebSocket (gemini-3.1-flash-live-preview) พร้อม Frame-Diff gating เพื่อประหยัดแรมและโควต้า",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["start", "ask", "stop", "status"],
+                        "description": "start = เริ่มสตรีม, ask = ถามเกี่ยวกับภาพสดตอนนี้, stop = หยุดสตรีม, status = เช็กสถานะ"
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["screen", "camera"],
+                        "description": "แหล่งวิดีโอสด (ค่าเริ่มต้น screen)"
+                    },
+                    "fps": {
+                        "type": "number",
+                        "description": "อัตราเฟรม (0.2 ถึง 2.0, ค่าเริ่มต้น 1.0)"
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "คำถามสำหรับ action='ask'"
+                    }
+                },
+                "required": ["action"]
+            }
+        }
     }
 ]
 
