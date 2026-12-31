@@ -23,7 +23,7 @@ try:
 except ImportError:
     cv2 = None
 from PyQt6.QtCore import (QEasingCurve, QPointF, QPropertyAnimation, QRect, QRectF, QSize, Qt,
-                          QTimer)
+                          QTimer, pyqtSignal)
 from PyQt6.QtGui import (QBrush, QColor, QDragEnterEvent, QDragLeaveEvent, QDropEvent,
                           QFont, QImage, QLinearGradient, QMovie, QPainter, QPainterPath, QPen,
                           QPixmap, QRadialGradient)
@@ -1375,10 +1375,11 @@ class CircularIconButton(QPushButton):
 
 
 class DynamicIsland(QWidget):
+    _skydive_state_changed = pyqtSignal(bool, bool)
     DEFAULT_W = 210
     DEFAULT_H = 36
     EXPANDED_W = 460
-    EXPANDED_H = 148
+    EXPANDED_H = 176
     NOTCH_ANSWER_W = 460
     NOTCH_ANSWER_H = 275
     NOTCH_APPS_W = 440
@@ -1553,14 +1554,18 @@ class DynamicIsland(QWidget):
         self.progress_bar.setVisible(False)
         layout.addWidget(self.progress_bar)
         
-        # ── Quick AI Model Pills (Coucou Style) ──
+        # ── Quick AI Model Pills (Coucou Style — 2 clean rows to avoid clipping) ──
         self.model_pills_widget = QWidget(self)
-        pills_layout = QHBoxLayout(self.model_pills_widget)
-        pills_layout.setContentsMargins(0, 2, 0, 2)
+        pills_outer = QVBoxLayout(self.model_pills_widget)
+        pills_outer.setContentsMargins(0, 2, 0, 2)
+        pills_outer.setSpacing(4)
+
+        pills_layout = QHBoxLayout()
+        pills_layout.setContentsMargins(0, 0, 0, 0)
         pills_layout.setSpacing(6)
         pills_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         pills_layout.addStretch()
-        
+
         self.model_buttons = {}
         self.models_data = [
             ("Groq 120B", "#F59E0B", "groq"),
@@ -1597,6 +1602,38 @@ class DynamicIsland(QWidget):
         self.btn_quota.clicked.connect(self._toggle_quota_gauge)
         pills_layout.addWidget(self.btn_quota)
         pills_layout.addStretch()
+        pills_outer.addLayout(pills_layout)
+
+        # ── Row 2: Skydive Live Mode Toggle & Mute Button ──
+        skydive_row = QHBoxLayout()
+        skydive_row.setContentsMargins(0, 0, 0, 0)
+        skydive_row.setSpacing(6)
+        skydive_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        skydive_row.addStretch()
+
+        self._skydive_active = False
+        self._skydive_muted = False
+        self._skydive_busy = False
+        self._skydive_state_changed.connect(self._apply_skydive_ui_state)
+
+        self.btn_skydive = QPushButton("🛸 Skydive", self.model_pills_widget)
+        self.btn_skydive.setFixedHeight(22)
+        self.btn_skydive.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_skydive.setToolTip("เปิด/ปิดโหมด Skydive (สตรีมจอสด + เสียง Iapetus + Show-Me Overlay)")
+        self.btn_skydive.clicked.connect(self._toggle_skydive_mode)
+        skydive_row.addWidget(self.btn_skydive)
+
+        self.btn_skydive_mute = QPushButton("🔊", self.model_pills_widget)
+        self.btn_skydive_mute.setFixedSize(26, 22)
+        self.btn_skydive_mute.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_skydive_mute.setToolTip("ปิด/เปิดเสียงพูดสด Iapetus ในโหมด Skydive")
+        self.btn_skydive_mute.setVisible(False)
+        self.btn_skydive_mute.clicked.connect(self._toggle_skydive_mute)
+        skydive_row.addWidget(self.btn_skydive_mute)
+
+        self._apply_skydive_ui_state(False, False)
+        skydive_row.addStretch()
+        pills_outer.addLayout(skydive_row)
 
         # Initialize pills active UI state from persistent config
         initial_eng = "groq"
@@ -2229,6 +2266,98 @@ class DynamicIsland(QWidget):
         threading.Thread(target=_notify, daemon=True).start()
 
         self.show_toast("AI Model Active", f"สลับโมเดลเป็น {model_name} เรียบร้อยแล้ว (ใช้งานจริง)", icon="⚡", duration=2500)
+
+    def _apply_skydive_ui_state(self, active: bool, muted: bool):
+        self._skydive_active = bool(active)
+        self._skydive_muted = bool(muted)
+        if active:
+            self.btn_skydive.setText("● Skydive ON")
+            self.btn_skydive.setStyleSheet("""
+                QPushButton {
+                    background: rgba(16, 185, 129, 0.28);
+                    color: #D1FAE5;
+                    border: 1px solid #10B981;
+                    border-radius: 4px;
+                    font-size: 10px;
+                    font-weight: bold;
+                    padding: 0 7px;
+                }
+                QPushButton:hover {
+                    background: rgba(239, 68, 68, 0.35);
+                    border: 1px solid #EF4444;
+                    color: #FFFFFF;
+                }
+            """)
+            self.btn_skydive_mute.setVisible(True)
+            self.btn_skydive_mute.setText("🔇" if muted else "🔊")
+            self.btn_skydive_mute.setStyleSheet("""
+                QPushButton {
+                    background: rgba(56, 189, 248, 0.16);
+                    color: #E0F2FE;
+                    border: 1px solid rgba(56, 189, 248, 0.45);
+                    border-radius: 4px;
+                    font-size: 10px;
+                    padding: 0 2px;
+                }
+                QPushButton:hover {
+                    background: rgba(56, 189, 248, 0.35);
+                    border: 1px solid #38BDF8;
+                }
+            """)
+        else:
+            self.btn_skydive.setText("🛸 Skydive")
+            self.btn_skydive.setStyleSheet("""
+                QPushButton {
+                    background: rgba(139, 92, 246, 0.14);
+                    color: #C4B5FD;
+                    border: 1px solid rgba(139, 92, 246, 0.40);
+                    border-radius: 4px;
+                    font-size: 10px;
+                    font-weight: bold;
+                    padding: 0 6px;
+                }
+                QPushButton:hover {
+                    background: rgba(139, 92, 246, 0.32);
+                    border: 1px solid #A78BFA;
+                    color: #FFFFFF;
+                }
+            """)
+            self.btn_skydive_mute.setVisible(False)
+
+    def _toggle_skydive_mode(self):
+        if self._skydive_busy:
+            return
+        self._skydive_busy = True
+        want_enable = not self._skydive_active
+        self.btn_skydive.setText("⏳ ...")
+
+        def _worker():
+            try:
+                from jarvis_core.desktop_copilot import start_skydive_mode, stop_skydive_mode
+                if want_enable:
+                    st = start_skydive_mode(source="screen", fps=1.0, voice_enabled=not self._skydive_muted)
+                    self._skydive_state_changed.emit(bool(st.get("active")), bool(st.get("muted")))
+                else:
+                    stop_skydive_mode()
+                    self._skydive_state_changed.emit(False, self._skydive_muted)
+            except Exception as exc:
+                logger.warning(f"[DynamicIsland] Skydive toggle error: {exc}")
+                self._skydive_state_changed.emit(False, self._skydive_muted)
+            finally:
+                self._skydive_busy = False
+
+        threading.Thread(target=_worker, daemon=True, name="IslandSkydiveToggle").start()
+
+    def _toggle_skydive_mute(self):
+        if not self._skydive_active:
+            return
+        target_mute = not self._skydive_muted
+        try:
+            from jarvis_core.desktop_copilot import set_skydive_muted
+            st = set_skydive_muted(target_mute)
+            self._apply_skydive_ui_state(bool(st.get("active", True)), bool(st.get("muted", target_mute)))
+        except Exception as exc:
+            logger.warning(f"[DynamicIsland] Skydive mute error: {exc}")
 
     # ──────────────────────────────────────────────────────────────────────────
     # 🎙️ Push-To-Talk Subsystem
