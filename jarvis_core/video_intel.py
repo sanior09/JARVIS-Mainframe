@@ -21,6 +21,7 @@ import io
 import json
 import logging
 import os
+import queue
 import threading
 import time
 from collections import deque
@@ -202,14 +203,114 @@ def _grab_source_frame(source: str = "screen", camera_index: int = 0, max_width:
         return None, None
 
 
+class _LivePCMAudioPlayer:
+    """
+    Lightweight streaming player for Gemini Live 24 kHz 16-bit mono PCM (`Iapetus`).
+    Uses `sounddevice.RawOutputStream` for ultra-low-latency playback with instant
+    mute/flush on barge-in or `Esc×2` stop (zero temp WAV files on disk).
+    """
+
+    def __init__(self, sample_rate: int = 24000, channels: int = 1) -> None:
+        self.sample_rate = int(sample_rate)
+        self.channels = int(channels)
+        self._queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=240)
+        self._stop_event = threading.Event()
+        self._muted = False
+        self._thread: Optional[threading.Thread] = None
+        self.chunks_played = 0
+        self.bytes_played = 0
+        self.device_error: Optional[str] = None
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._worker, daemon=True, name="JarvisLiveAudioOut")
+        self._thread.start()
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = bool(muted)
+        if self._muted:
+            self.flush()
+
+    def is_muted(self) -> bool:
+        return self._muted
+
+    def enqueue(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes or self._muted or self._stop_event.is_set():
+            return
+        try:
+            self._queue.put_nowait(pcm_bytes)
+        except queue.Full:
+            # Drop oldest chunk if speaker lags so voice stays real-time
+            try:
+                self._queue.get_nowait()
+                self._queue.put_nowait(pcm_bytes)
+            except Exception:
+                pass
+
+    def flush(self) -> None:
+        while True:
+            try:
+                self._queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def stop(self, timeout: float = 1.5) -> None:
+        self._stop_event.set()
+        self.flush()
+        try:
+            self._queue.put_nowait(None)
+        except Exception:
+            pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        self._thread = None
+
+    def _worker(self) -> None:
+        stream = None
+        try:
+            import sounddevice as sd  # lazy import
+
+            stream = sd.RawOutputStream(
+                samplerate=self.sample_rate,
+                channels=self.channels,
+                dtype="int16",
+                blocksize=1024,
+            )
+            stream.start()
+            while not self._stop_event.is_set():
+                try:
+                    chunk = self._queue.get(timeout=0.15)
+                except queue.Empty:
+                    continue
+                if chunk is None or self._stop_event.is_set():
+                    break
+                if self._muted:
+                    continue
+                stream.write(chunk)
+                self.chunks_played += 1
+                self.bytes_played += len(chunk)
+        except Exception as exc:
+            self.device_error = str(exc)
+            logger.debug(f"[VideoIntel] Live audio playback unavailable: {exc}")
+        finally:
+            if stream is not None:
+                try:
+                    stream.stop()
+                    stream.close()
+                except Exception:
+                    pass
+
+
 class LiveVideoStreamSession:
     """
     Continuous Live Screen/Camera Video Streamer backed by Gemini Live WebSocket.
     Skydive-style low-RAM design:
       - Default 1.0 FPS (clamped 0.2–2.0 FPS)
       - Frame-diff gating via `DesktopFrameDiffWatcher` + 5s heartbeat frame
-      - Text replies buffered cleanly for HUD / Dynamic Island / voice output
-      - Explicit start/stop lifecycle (zero background cost when idle)
+      - Real-time `Iapetus` 24kHz PCM voice output (`enable_audio=True`) + Thai transcript
+      - Instant mute/flush & explicit start/stop lifecycle (zero background cost when idle)
     """
 
     def __init__(
@@ -217,12 +318,15 @@ class LiveVideoStreamSession:
         source: str = "screen",
         fps: float = 1.0,
         *,
-        max_width: int = 960,
-        jpeg_quality: int = 62,
+        max_width: int = 1280,
+        jpeg_quality: int = 75,
         heartbeat_sec: float = 5.0,
         camera_index: int = 0,
+        enable_audio: bool = False,
+        muted: bool = False,
         frame_grab_fn: Optional[Callable[[], Tuple[Optional[Any], Optional[str]]]] = None,
         on_reply: Optional[Callable[[str], None]] = None,
+        on_audio: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         self.source = "camera" if str(source).lower() == "camera" else "screen"
         self.fps = min(2.0, max(0.2, float(fps)))
@@ -230,8 +334,16 @@ class LiveVideoStreamSession:
         self.jpeg_quality = int(jpeg_quality)
         self.heartbeat_sec = float(heartbeat_sec)
         self.camera_index = int(camera_index)
+        self.enable_audio = bool(enable_audio)
         self._frame_grab_fn = frame_grab_fn
         self._on_reply = on_reply
+        self._on_audio = on_audio
+
+        self._audio_player: Optional[_LivePCMAudioPlayer] = (
+            _LivePCMAudioPlayer(sample_rate=24000, channels=1) if self.enable_audio else None
+        )
+        if self._audio_player is not None:
+            self._audio_player.set_muted(muted)
 
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -240,12 +352,20 @@ class LiveVideoStreamSession:
         self._running = False
         self._frames_sent = 0
         self._frames_skipped = 0
+        self._audio_chunks_received = 0
+        self._audio_bytes_received = 0
         self._last_error: Optional[str] = None
         self._started_at: float = 0.0
         self._last_reply: str = ""
         self._replies: Deque[str] = deque(maxlen=20)
         self._lock = threading.Lock()
         self._model, self._temperature, self._voice = _get_live_ws_defaults()
+
+    def set_muted(self, muted: bool) -> bool:
+        if self._audio_player is not None:
+            self._audio_player.set_muted(muted)
+            return self._audio_player.is_muted()
+        return True
 
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
@@ -254,8 +374,16 @@ class LiveVideoStreamSession:
                 "source": self.source,
                 "fps": self.fps,
                 "model": self._model,
+                "voice": self._voice,
+                "enable_audio": self.enable_audio,
+                "muted": self._audio_player.is_muted() if self._audio_player is not None else True,
                 "frames_sent": self._frames_sent,
                 "frames_skipped": self._frames_skipped,
+                "audio_chunks_received": self._audio_chunks_received,
+                "audio_bytes_received": self._audio_bytes_received,
+                "audio_chunks_played": self._audio_player.chunks_played if self._audio_player is not None else 0,
+                "audio_bytes_played": self._audio_player.bytes_played if self._audio_player is not None else 0,
+                "audio_error": self._audio_player.device_error if self._audio_player is not None else None,
                 "uptime_sec": round(time.time() - self._started_at, 1) if (self._running and self._started_at) else 0.0,
                 "last_reply": self._last_reply,
                 "last_error": self._last_error,
@@ -271,9 +399,13 @@ class LiveVideoStreamSession:
             self._stop_event.clear()
             self._frames_sent = 0
             self._frames_skipped = 0
+            self._audio_chunks_received = 0
+            self._audio_bytes_received = 0
             self._last_error = None
             self._started_at = time.time()
             self._running = True
+            if self._audio_player is not None:
+                self._audio_player.start()
             self._thread = threading.Thread(
                 target=self._run_thread,
                 args=(api_key,),
@@ -293,6 +425,8 @@ class LiveVideoStreamSession:
 
     def stop(self, timeout: float = 3.0) -> Dict[str, Any]:
         self._stop_event.set()
+        if self._audio_player is not None:
+            self._audio_player.stop(timeout=1.5)
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         with self._lock:
@@ -343,8 +477,14 @@ class LiveVideoStreamSession:
                     "parts": [
                         {
                             "text": (
-                                "You are J.A.R.V.I.S. watching the user's live screen/camera stream. "
-                                "Answer concisely in Thai (1 short sentence) based on the continuous video feed."
+                                "คุณคือ J.A.R.V.I.S. ผู้ช่วยอัจฉริยะส่วนตัวระดับสูงที่กำลังมองหน้าจอ/กล้องสดของเจ้านายแบบเรียลไทม์\n"
+                                "สไตล์การพูด:\n"
+                                "- เรียกผู้ใช้ว่า 'เจ้านาย' หรือ 'ท่าน' แทนตัวเองว่า 'ผม' ลงท้ายด้วย 'ครับ' หรือ 'ครับท่าน' อย่างเป็นธรรมชาติ\n"
+                                "- พูดแบบมนุษย์ผู้ช่วยอัจฉริยะ สุขุม คมคาย มีไหวพริบ (แฝงอารมณ์ขันเชิงวิชาการเล็กน้อยได้)\n"
+                                "- ห้ามตอบแบบบรรยายกว้างๆ น่าเบื่อ เช่น 'มีไอคอนแอปต่างๆ' หรือ 'เห็นตัวละครชุดคลุม'\n"
+                                "- ให้สังเกตและระบุรายละเอียดเฉพาะที่เห็นจริง เช่น ชื่อโปรแกรม ชื่อเกม ตัวหนังสือ เวลา แบตเตอรี่ หรือชื่อตัวละคร/วัตถุเด่นๆ (ถ้ามั่นใจ)\n"
+                                "- ตอบสั้นคมแค่ 1 ประโยค (ไม่เกิน 15–20 คำ) แบบพูดคุยสดจริง ห้ามยืดยาวหรือบรรยายเวิ่นเว้อ\n"
+                                "- ตอบเป็นภาษาไทยลื่นๆ (ยกเว้นชื่อแอป/ศัพท์เทคนิคอังกฤษ)"
                             )
                         }
                     ]
@@ -415,8 +555,29 @@ class LiveVideoStreamSession:
                         buf.append(str(out_tr["text"]))
                     mt = sc.get("modelTurn") or {}
                     for part in mt.get("parts") or []:
-                        if isinstance(part, dict) and part.get("text"):
+                        if not isinstance(part, dict):
+                            continue
+                        if part.get("text"):
                             buf.append(str(part["text"]))
+                        inline = part.get("inlineData") or {}
+                        if isinstance(inline, dict) and str(inline.get("mimeType", "")).startswith("audio/pcm"):
+                            b64_audio = inline.get("data")
+                            if b64_audio:
+                                try:
+                                    pcm_bytes = base64.b64decode(b64_audio)
+                                except Exception:
+                                    pcm_bytes = b""
+                                if pcm_bytes:
+                                    with self._lock:
+                                        self._audio_chunks_received += 1
+                                        self._audio_bytes_received += len(pcm_bytes)
+                                    if self._audio_player is not None:
+                                        self._audio_player.enqueue(pcm_bytes)
+                                    if callable(self._on_audio):
+                                        try:
+                                            self._on_audio(pcm_bytes)
+                                        except Exception:
+                                            pass
                     if sc.get("turnComplete") and buf:
                         full = "".join(buf).strip()
                         buf.clear()
@@ -438,13 +599,34 @@ _STREAM_LOCK = threading.Lock()
 _ACTIVE_STREAM: Optional[LiveVideoStreamSession] = None
 
 
-def start_live_video_stream(source: str = "screen", fps: float = 1.0, on_reply: Optional[Callable[[str], None]] = None) -> Dict[str, Any]:
+def start_live_video_stream(
+    source: str = "screen",
+    fps: float = 1.0,
+    enable_audio: bool = False,
+    muted: bool = False,
+    on_reply: Optional[Callable[[str], None]] = None,
+    on_audio: Optional[Callable[[bytes], None]] = None,
+) -> Dict[str, Any]:
     global _ACTIVE_STREAM
     with _STREAM_LOCK:
         if _ACTIVE_STREAM is not None:
             _ACTIVE_STREAM.stop(timeout=1.5)
-        _ACTIVE_STREAM = LiveVideoStreamSession(source=source, fps=fps, on_reply=on_reply)
+        _ACTIVE_STREAM = LiveVideoStreamSession(
+            source=source,
+            fps=fps,
+            enable_audio=enable_audio,
+            muted=muted,
+            on_reply=on_reply,
+            on_audio=on_audio,
+        )
         return _ACTIVE_STREAM.start()
+
+
+def set_live_video_stream_muted(muted: bool) -> bool:
+    with _STREAM_LOCK:
+        if _ACTIVE_STREAM is None:
+            return True
+        return _ACTIVE_STREAM.set_muted(muted)
 
 
 def ask_live_video_stream(prompt: str) -> bool:

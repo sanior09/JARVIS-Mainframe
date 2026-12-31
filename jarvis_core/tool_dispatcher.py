@@ -158,6 +158,36 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
             else:
                 return f"Unknown computer action: {action}"
 
+    elif name == "skydive_mode":
+        from jarvis_core.desktop_copilot import (
+            ask_skydive,
+            get_skydive_mode_status,
+            set_skydive_muted,
+            start_skydive_mode,
+            stop_skydive_mode,
+            toggle_skydive_mode,
+        )
+        act = str(args.get("action") or "status").lower()
+        if act in ("on", "start"):
+            return start_skydive_mode(
+                source=str(args.get("source") or "screen"),
+                voice_enabled=bool(args.get("voice_enabled", True)),
+            )
+        if act in ("off", "stop"):
+            return stop_skydive_mode()
+        if act == "toggle":
+            return toggle_skydive_mode(
+                source=str(args.get("source") or "screen"),
+                voice_enabled=bool(args.get("voice_enabled", True)),
+            )
+        if act == "mute":
+            return set_skydive_muted(True)
+        if act == "unmute":
+            return set_skydive_muted(False)
+        if act == "ask":
+            return {"ok": ask_skydive(str(args.get("question") or "")), "status": get_skydive_mode_status()}
+        return get_skydive_mode_status()
+
     elif name == "desktop_copilot":
         from jarvis_core.desktop_copilot import run_hybrid_desktop_copilot
         from modules.jarvis_screen_takeover import clear_desktop_annotations, hide_virtual_pointer

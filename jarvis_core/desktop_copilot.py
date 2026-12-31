@@ -531,3 +531,116 @@ def run_hybrid_desktop_copilot(
         "annotations": annotations,
         "message": f"วงชี้ตำแหน่ง '{top['label']}' บนหน้าจอให้แล้วครับท่าน ({reason})",
     }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# Unified Toggleable Skydive Mode (Live Video + Iapetus Voice + Show-Me Overlay)
+# ══════════════════════════════════════════════════════════════════════════════
+_SKYDIVE_ACTIVE = False
+
+
+def start_skydive_mode(
+    source: str = "screen",
+    fps: float = 1.0,
+    voice_enabled: bool = True,
+    on_reply: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Enable unified Skydive Mode: live screen/camera stream + live Iapetus voice + Dynamic Island transcript."""
+    global _SKYDIVE_ACTIVE
+    from jarvis_core.video_intel import start_live_video_stream
+
+    clear_override()
+
+    def _default_reply_hook(text: str) -> None:
+        try:
+            from modules.native_hud_windows import notify_island
+
+            notify_island("Skydive Live", text[:140], icon="🛸")
+        except Exception:
+            pass
+        if callable(on_reply):
+            on_reply(text)
+
+    st = start_live_video_stream(
+        source=source,
+        fps=fps,
+        enable_audio=True,
+        muted=not bool(voice_enabled),
+        on_reply=_default_reply_hook,
+    )
+    with _LOCK:
+        _SKYDIVE_ACTIVE = True
+    try:
+        from modules.native_hud_windows import notify_island
+
+        v_label = "เปิดเสียง Iapetus" if voice_enabled else "ปิดเสียง (ข้อความอย่างเดียว)"
+        notify_island("โหมด Skydive เปิดแล้ว", f"{source} @ {st['fps']} FPS • {v_label}", icon="🛸")
+    except Exception:
+        pass
+    return get_skydive_mode_status()
+
+
+def stop_skydive_mode() -> Dict[str, Any]:
+    """Disable Skydive Mode immediately: stop stream, flush audio, clear Show-Me overlay & pointer."""
+    global _SKYDIVE_ACTIVE
+    from jarvis_core.video_intel import stop_live_video_stream
+
+    stream_st = stop_live_video_stream()
+    try:
+        from modules.jarvis_screen_takeover import clear_desktop_annotations, hide_virtual_pointer
+
+        clear_desktop_annotations()
+        hide_virtual_pointer()
+    except Exception:
+        pass
+    with _LOCK:
+        _SKYDIVE_ACTIVE = False
+    try:
+        from modules.native_hud_windows import notify_island
+
+        notify_island(
+            "ปิดโหมด Skydive แล้ว",
+            f"ส่ง {stream_st.get('frames_sent', 0)} เฟรม • ข้ามเฟรมซ้ำ {stream_st.get('frames_skipped', 0)} เฟรม",
+            icon="🛑",
+        )
+    except Exception:
+        pass
+    return {
+        "active": False,
+        "stream": stream_st,
+    }
+
+
+def toggle_skydive_mode(source: str = "screen", fps: float = 1.0, voice_enabled: bool = True) -> Dict[str, Any]:
+    if get_skydive_mode_status()["active"]:
+        return stop_skydive_mode()
+    return start_skydive_mode(source=source, fps=fps, voice_enabled=voice_enabled)
+
+
+def set_skydive_muted(muted: bool) -> Dict[str, Any]:
+    from jarvis_core.video_intel import set_live_video_stream_muted
+
+    now_muted = set_live_video_stream_muted(muted)
+    st = get_skydive_mode_status()
+    st["muted"] = now_muted
+    return st
+
+
+def ask_skydive(prompt: str) -> bool:
+    from jarvis_core.video_intel import ask_live_video_stream
+
+    return ask_live_video_stream(prompt)
+
+
+def get_skydive_mode_status() -> Dict[str, Any]:
+    from jarvis_core.video_intel import get_live_video_stream_status
+
+    stream_st = get_live_video_stream_status()
+    with _LOCK:
+        active = bool(_SKYDIVE_ACTIVE and stream_st.get("running"))
+    return {
+        "active": active,
+        "muted": bool(stream_st.get("muted", True)),
+        "voice": stream_st.get("voice", "Iapetus"),
+        "stream": stream_st,
+    }

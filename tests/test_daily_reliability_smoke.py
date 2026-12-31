@@ -895,3 +895,14 @@ def test_native_video_intel_files_api_and_live_stream_contract():
     assert "live_video_stream" in r_live
     assert intent_router.analyze_system_1_routing("วิเคราะห์วิดีโอนี้ให้หน่อย") is False
     assert intent_router.analyze_system_1_routing("สตรีมจอสดให้หน่อย") is False
+
+    # Skydive mode unified routing & PCM player mute/flush contract
+    r_sky = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("เปิดโหมด Skydive", TOOLS_DEFINITION)}
+    assert "skydive_mode" in r_sky
+    assert intent_router.analyze_system_1_routing("เปิดโหมด Skydive") is False
+    assert intent_router.analyze_system_1_routing("ปิดโหมด Skydive") is False
+    player = video_intel._LivePCMAudioPlayer()
+    player.enqueue(b"\x00\x00" * 100)
+    player.set_muted(True)
+    assert player.is_muted() is True
+    assert player._queue.empty() is True

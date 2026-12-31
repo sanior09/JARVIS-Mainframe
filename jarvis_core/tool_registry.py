@@ -1404,6 +1404,37 @@ TOOLS_DEFINITION = [
                 "required": ["action"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "skydive_mode",
+            "description": "เปิด/ปิด/สลับโหมด Skydive แบบรวมศูนย์ (สตรีมจอ/กล้องสด + พูดเสียง Iapetus ออกลำโพงสด + ข้อความบน Dynamic Island + Show-Me Overlay + หยุดฉุกเฉิน Esc×2)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["on", "off", "toggle", "mute", "unmute", "ask", "status"],
+                        "description": "on=เปิดโหมด Skydive, off=ปิดและคืน RAM, toggle=สลับเปิด/ปิด, mute/unmute=ปิดหรือเปิดเสียง Iapetus, ask=ถามภาพสด, status=เช็กสถานะ"
+                    },
+                    "source": {
+                        "type": "string",
+                        "enum": ["screen", "camera"],
+                        "description": "แหล่งภาพสด (ค่าเริ่มต้น screen)"
+                    },
+                    "voice_enabled": {
+                        "type": "boolean",
+                        "description": "เปิดเสียงพูดสด Iapetus หรือไม่ (ค่าเริ่มต้น true)"
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "คำถามสำหรับ action='ask'"
+                    }
+                },
+                "required": ["action"]
+            }
+        }
     }
 ]
 

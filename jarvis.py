@@ -6353,6 +6353,7 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "update_user_profile": lambda a: update_user_profile(a.get("key"), a.get("value")),
         "generate_image": lambda a: generate_image_operation(a.get("prompt")),
         "vision_hud_command": lambda a: _exec_vision_hud_tool(a),
+        "skydive_mode": lambda a: _exec_skydive_mode_tool(a),
         "desktop_copilot": lambda a: _exec_desktop_copilot_tool(a),
         "analyze_video_file": lambda a: _exec_analyze_video_file_tool(a),
         "live_video_stream": lambda a: _exec_live_video_stream_tool(a),
@@ -6961,6 +6962,50 @@ def _exec_pull_research_wall_tool(args: dict) -> str:
         return msg
     except Exception as e:
         return f"ไม่สามารถดึง Research Wall ได้: {e}"
+
+
+def _exec_skydive_mode_tool(args: dict) -> str:
+    from jarvis_core.desktop_copilot import (
+        ask_skydive,
+        get_skydive_mode_status,
+        set_skydive_muted,
+        start_skydive_mode,
+        stop_skydive_mode,
+        toggle_skydive_mode,
+    )
+    act = str(args.get("action") or "status").lower()
+    try:
+        if act in ("on", "start"):
+            st = start_skydive_mode(
+                source=str(args.get("source") or "screen"),
+                voice_enabled=bool(args.get("voice_enabled", True)),
+            )
+            voice_txt = "เปิดเสียง Iapetus สด" if not st["muted"] else "ปิดเสียง (ข้อความอย่างเดียว)"
+            return f"เปิดโหมด Skydive เรียบร้อยครับท่าน ({voice_txt} — กด Esc×2 หรือสั่ง 'ปิดโหมด Skydive' ได้ทุกเมื่อครับ)"
+        if act in ("off", "stop"):
+            st = stop_skydive_mode()
+            ss = st.get("stream") or {}
+            return f"ปิดโหมด Skydive และล้างหน้าจอเรียบร้อยครับ (ส่ง {ss.get('frames_sent', 0)} เฟรม / ข้าม {ss.get('frames_skipped', 0)} เฟรม)"
+        if act == "toggle":
+            st = toggle_skydive_mode(
+                source=str(args.get("source") or "screen"),
+                voice_enabled=bool(args.get("voice_enabled", True)),
+            )
+            return "เปิดโหมด Skydive แล้วครับท่าน" if st.get("active") else "ปิดโหมด Skydive แล้วครับท่าน"
+        if act == "mute":
+            set_skydive_muted(True)
+            return "ปิดเสียง Skydive เรียบร้อยครับ (ยังคงแสดงข้อความบน Dynamic Island)"
+        if act == "unmute":
+            set_skydive_muted(False)
+            return "เปิดเสียง Skydive (Iapetus) เรียบร้อยครับท่าน"
+        if act == "ask":
+            q = str(args.get("question") or "").strip()
+            if not ask_skydive(q):
+                return "โหมด Skydive ยังปิดอยู่ครับท่าน สั่ง 'เปิดโหมด Skydive' ก่อนได้เลยครับ"
+            return f"ส่งคำถามเข้าโหมด Skydive สดแล้วครับ: {q}"
+        return json.dumps(get_skydive_mode_status(), ensure_ascii=False)
+    except Exception as exc:
+        return f"โหมด Skydive ขัดข้อง: {exc}"
 
 
 def _exec_desktop_copilot_tool(args: dict) -> str:

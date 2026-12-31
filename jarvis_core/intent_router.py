@@ -101,7 +101,12 @@ _KEYWORD_TOOL_MAPPING: Dict[str, List[str]] = {
     "สอนกด": ["desktop_copilot"],
     "ล้างวง": ["desktop_copilot"],
     "show me": ["desktop_copilot"],
-    "skydive": ["desktop_copilot"],
+    "skydive": ["skydive_mode", "desktop_copilot"],
+    "สกายไดฟ์": ["skydive_mode", "desktop_copilot"],
+    "เปิดโหมด skydive": ["skydive_mode"],
+    "ปิดโหมด skydive": ["skydive_mode"],
+    "ปิดเสียง skydive": ["skydive_mode"],
+    "เปิดเสียง skydive": ["skydive_mode"],
     "แคป": ["take_screenshot"],
     "แคปจอ": ["take_screenshot"],
     "screenshot": ["take_screenshot"],
@@ -550,7 +555,7 @@ _STRICT_ACTION_KEYWORDS = (
     # ROSE Native HUD, Skydive Hybrid Copilot & Deep Product Intel
     "กางข้อมูล", "กางการ์ด", "แสดงการ์ด", "ปิดการ์ด", "เคลียร์การ์ด", "research wall",
     "ค้นลึก", "รีวิวสินค้า", "รีวิว", "วงวัตถุ", "ไฮไลท์", "highlight", "ตีกรอบ",
-    "ชี้ให้", "ชี้เป้า", "อยู่ตรงไหน", "กดตรงไหน", "คลิกตรงไหน", "วงให้", "สอนกด", "ล้างวง", "show me", "skydive",
+    "ชี้ให้", "ชี้เป้า", "อยู่ตรงไหน", "กดตรงไหน", "คลิกตรงไหน", "วงให้", "สอนกด", "ล้างวง", "show me", "skydive", "สกายไดฟ์",
     "วิเคราะห์วิดีโอ", "วิเคราะห์คลิป", "สรุปคลิป", "สรุปวิดีโอ", "ดูคลิป", "สตรีมจอ", "แชร์จอ", "ดูจอสด", "หยุดสตรีม",
     # รูปภาพ กล้อง และการมองเห็นหน้าจอ
     "รูป", "ภาพ", "รูปภาพ", "วาด", "วาดรูป", "วาดภาพ", "สร้างรูป", "สร้างภาพ", "เสกรูป",
