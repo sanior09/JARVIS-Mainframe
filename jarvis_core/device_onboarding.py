@@ -215,7 +215,7 @@ DEVICE_ID = {dev_id!r}
 TOOL_SCHEMA = {json.dumps(schema, ensure_ascii=False, indent=4)}
 
 
-def execute(args: dict) -> dict:
+def execute(args: dict, *, in_process: bool = True) -> dict:
     from jarvis_core.device_onboarding import execute_device_action
 
     action = str((args or {{}}).get("action") or "status").strip()
@@ -228,7 +228,13 @@ def execute(args: dict) -> dict:
             payload = json.loads(raw_payload)
         except Exception:
             payload = {{"text": raw_payload.strip()}}
-    return execute_device_action(DEVICE_ID, action, payload=payload, base_dir=ROOT_DIR)
+    return execute_device_action(
+        DEVICE_ID,
+        action,
+        payload=payload,
+        base_dir=ROOT_DIR,
+        in_process=in_process,
+    )
 
 
 if __name__ == "__main__":
@@ -236,7 +242,7 @@ if __name__ == "__main__":
     parser.add_argument("--action", default="status")
     parser.add_argument("--payload", default="")
     parsed, _unknown = parser.parse_known_args()
-    out = execute({{"action": parsed.action, "payload": parsed.payload}})
+    out = execute({{"action": parsed.action, "payload": parsed.payload}}, in_process=False)
     print(json.dumps(out, ensure_ascii=False))
 '''
     # Strict syntax / AST verification BEFORE ever writing to disk
@@ -268,10 +274,10 @@ def _write_device_doc(manifest: Dict[str, Any], base_dir: str) -> str:
     return doc_path
 
 
-def _record_device_in_db(manifest: Dict[str, Any], base_dir: str) -> None:
+def _record_device_in_db(manifest: Dict[str, Any], base_dir: str) -> Tuple[bool, str]:
     db_path = os.path.join(base_dir, "data", "jarvis.db")
     if not os.path.exists(db_path):
-        return
+        return False, f"DB not found: {db_path}"
     try:
         conn = sqlite3.connect(db_path, timeout=5)
         try:
@@ -281,19 +287,24 @@ def _record_device_in_db(manifest: Dict[str, Any], base_dir: str) -> None:
                 f"endpoint={manifest.get('endpoint') or 'local'}, "
                 f"tool=device_{manifest['device_id']})"
             )
+            now_ts = time.time()
             conn.execute(
-                "INSERT INTO memories (action, content) VALUES (?, ?)",
-                (f"device_onboard_{manifest['device_id']}", summary),
+                "INSERT INTO memories (action, content, tag) VALUES (?, ?, ?)",
+                (f"device_onboard_{manifest['device_id']}", summary, "device_onboarding"),
             )
             conn.execute(
-                "INSERT INTO knowledge_graph (entity_a, relation, entity_b, created_at) VALUES (?, ?, ?, ?)",
-                ("J.A.R.V.I.S.", "CONNECTED_DEVICE", manifest["name"], time.time()),
+                "INSERT INTO knowledge_graph (entity_a, relation, entity_b, valid_from, confidence, source, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("J.A.R.V.I.S.", "CONNECTED_DEVICE", manifest["name"], now_ts, 1.0, "device_onboarding", now_ts),
             )
             conn.commit()
+            return True, ""
         finally:
             conn.close()
     except Exception as exc:
-        logger.debug(f"[DeviceOnboarding] DB log skipped: {exc}")
+        err_msg = f"{type(exc).__name__}: {exc}"
+        logger.warning(f"[DeviceOnboarding] DB record FAILED for '{manifest.get('device_id')}': {err_msg}")
+        return False, err_msg
 
 
 def _probe_lan_device(endpoint: str, timeout_sec: float = 1.5) -> Dict[str, Any]:
@@ -366,9 +377,11 @@ def register_new_device(
     os.replace(tmp_path, manifest_path)
 
     doc_path = _write_device_doc(manifest, base_dir)
-    _record_device_in_db(manifest, base_dir)
+    db_recorded, db_error = _record_device_in_db(manifest, base_dir)
 
     tool_path = None
+    hot_reloaded = False
+    hot_reload_error = ""
     if generate_tool:
         tools_dir = _dynamic_tools_dir(base_dir)
         os.makedirs(tools_dir, exist_ok=True)
@@ -379,25 +392,44 @@ def register_new_device(
         if callable(hot_reload_fn):
             try:
                 hot_reload_fn()
+                hot_reloaded = True
             except Exception as exc:
-                logger.debug(f"[DeviceOnboarding] hot_reload warning: {exc}")
+                hot_reload_error = f"{type(exc).__name__}: {exc}"
+                logger.warning(f"[DeviceOnboarding] hot_reload FAILED for '{clean_id}': {hot_reload_error}")
 
     probe_result = None
     if dry_run_probe and clean_proto == "lan_http" and manifest["endpoint"]:
         probe_result = _probe_lan_device(manifest["endpoint"])
 
-    logger.info(f"[DeviceOnboarding] Registered '{manifest['name']}' ({clean_id}, {clean_proto})")
+    warnings: List[str] = []
+    if not db_recorded and db_error:
+        warnings.append(f"บันทึกฐานข้อมูลความจำไม่สำเร็จ ({db_error})")
+    if callable(hot_reload_fn) and generate_tool and not hot_reloaded and hot_reload_error:
+        warnings.append(f"hot-reload เครื่องมือไม่สำเร็จ ({hot_reload_error})")
+
+    msg = (
+        f"ลงทะเบียนอุปกรณ์ '{manifest['name']}' เรียบร้อยแล้วครับท่าน "
+        f"(protocol={clean_proto}, tool=device_{clean_id}, actions={', '.join(caps.keys())})"
+    )
+    if warnings:
+        msg += " [คำเตือน: " + "; ".join(warnings) + "]"
+
+    logger.info(
+        f"[DeviceOnboarding] Registered '{manifest['name']}' ({clean_id}, {clean_proto}, db_recorded={db_recorded})"
+    )
     return {
         "status": "ok",
         "device": manifest,
         "manifest_path": manifest_path,
         "doc_path": doc_path,
         "tool_path": tool_path,
+        "db_recorded": db_recorded,
+        "db_error": db_error,
+        "hot_reloaded": hot_reloaded,
+        "hot_reload_error": hot_reload_error,
+        "warnings": warnings,
         "probe": probe_result,
-        "message": (
-            f"ลงทะเบียนอุปกรณ์ '{manifest['name']}' เรียบร้อยแล้วครับท่าน "
-            f"(protocol={clean_proto}, tool=device_{clean_id}, actions={', '.join(caps.keys())})"
-        ),
+        "message": msg,
     }
 
 
@@ -411,10 +443,12 @@ def list_registered_devices(base_dir: str = ROOT_DIR) -> List[Dict[str, Any]]:
             continue
         fp = os.path.join(dev_dir, fn)
         try:
-            data = json.load(open(fp, "r", encoding="utf-8"))
+            with open(fp, "r", encoding="utf-8") as f:
+                data = json.load(f)
             if isinstance(data, dict) and data.get("device_id"):
                 devices.append(data)
-        except Exception:
+        except Exception as exc:
+            logger.warning(f"[DeviceOnboarding] Skipping unreadable manifest '{fn}': {exc}")
             continue
     return devices
 
@@ -428,8 +462,10 @@ def get_device(device_id: str, base_dir: str = ROOT_DIR) -> Optional[Dict[str, A
     if not os.path.exists(fp):
         return None
     try:
-        return json.load(open(fp, "r", encoding="utf-8"))
-    except Exception:
+        with open(fp, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as exc:
+        logger.warning(f"[DeviceOnboarding] Failed to read manifest '{fp}': {exc}")
         return None
 
 
@@ -464,12 +500,95 @@ def _join_endpoint(base_url: str, sub_path: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}/{p.lstrip('/')}"
 
 
+def _coerce_payload(raw_payload: Any) -> Optional[Dict[str, Any]]:
+    if raw_payload is None:
+        return None
+    if isinstance(raw_payload, dict):
+        return raw_payload
+    if isinstance(raw_payload, str):
+        s = raw_payload.strip()
+        if not s:
+            return None
+        try:
+            parsed = json.loads(s)
+            return parsed if isinstance(parsed, dict) else {"value": parsed}
+        except Exception:
+            return {"text": s}
+    return {"value": raw_payload}
+
+
+def _forward_iot_command_to_mainframe(
+    node_id: str,
+    action: str,
+    payload: Optional[Dict[str, Any]] = None,
+    *,
+    timeout_sec: float = 3.0,
+) -> Dict[str, Any]:
+    """Forward an out-of-process IoT command to the live local J.A.R.V.I.S. Flask queue."""
+    raw_port = (os.getenv("JARVIS_PORT") or "5050").strip()
+    try:
+        port = int(raw_port)
+        if not (1 <= port <= 65535):
+            raise ValueError("port out of range")
+    except ValueError:
+        port = 5050
+
+    url = f"http://127.0.0.1:{port}/api/iot/command"
+    headers = {"Content-Type": "application/json", "User-Agent": "JARVIS-DeviceAdapter/1.0"}
+    iot_token = (os.getenv("JARVIS_IOT_TOKEN") or "").strip()
+    if iot_token:
+        headers["X-JARVIS-IOT-TOKEN"] = iot_token
+
+    body = json.dumps(
+        {"device_id": node_id, "action": action, "value": payload},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:  # nosec B310
+            raw = resp.read(65536).decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except Exception:
+                parsed = {"raw": raw}
+            return {
+                "status": "ok",
+                "delivery": "mainframe_http",
+                "device_id": node_id,
+                "result": parsed,
+            }
+    except urllib.error.HTTPError as he:
+        err_body = ""
+        try:
+            err_body = he.read(2048).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return {
+            "status": "error",
+            "delivery": "mainframe_http_failed",
+            "device_id": node_id,
+            "http_status": int(he.code),
+            "error": f"Mainframe rejected IoT command (HTTP {he.code}): {err_body or he.reason}",
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "delivery": "mainframe_http_failed",
+            "device_id": node_id,
+            "error": (
+                f"ส่งคำสั่ง IoT ข้ามโปรเซสไปยัง J.A.R.V.I.S. Mainframe ({url}) ไม่สำเร็จ: {exc} "
+                "— กรุณาเปิด jarvis.py หรือเรียกผ่าน control_registered_device ในโปรเซสหลัก"
+            ),
+        }
+
+
 def execute_device_action(
     device_id: str,
     action: str = "status",
-    payload: Optional[Dict[str, Any]] = None,
+    payload: Any = None,
     *,
     base_dir: str = ROOT_DIR,
+    in_process: bool = True,
     lan_sender_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Universal command dispatcher for any self-onboarded device."""
@@ -480,7 +599,12 @@ def execute_device_action(
             "error": f"ไม่พบอุปกรณ์ '{device_id}' ในทะเบียนครับท่าน — สั่งลงทะเบียนก่อนได้เลยครับ",
         }
 
-    clean_action = sanitize_device_id(action or "status")
+    try:
+        clean_action = sanitize_device_id(action or "status")
+    except ValueError as exc:
+        return {"status": "error", "device_id": device_id, "error": str(exc)}
+
+    coerced_payload = _coerce_payload(payload)
     caps = manifest.get("capabilities") or {}
     spec = caps.get(clean_action) or {"method": "POST", "path": f"/api/{clean_action}"}
     proto = manifest.get("protocol", "generic")
@@ -491,26 +615,46 @@ def execute_device_action(
             return {"status": "error", "error": f"อุปกรณ์ '{device_id}' ยังไม่ได้ระบุ LAN URL ครับ"}
         target_url = _join_endpoint(endpoint, spec.get("path", ""))
         method = str(spec.get("method") or "POST").upper()
-        if lan_sender_fn is not None:
-            return lan_sender_fn(url=target_url, method=method, payload=payload)
-        from jarvis_core.lan_http_control import send_lan_http_request
+        try:
+            if lan_sender_fn is not None:
+                return lan_sender_fn(url=target_url, method=method, payload=coerced_payload)
+            from jarvis_core.lan_http_control import send_lan_http_request
 
-        return send_lan_http_request(url=target_url, method=method, payload=payload)
+            return send_lan_http_request(url=target_url, method=method, payload=coerced_payload)
+        except (ValueError, PermissionError) as exc:
+            return {"status": "error", "device_id": device_id, "error": str(exc)}
 
     if proto == "iot_bridge":
+        node_id = endpoint or manifest["device_id"]
+        if not in_process:
+            return _forward_iot_command_to_mainframe(node_id, clean_action, coerced_payload)
         from jarvis_core.iot_bridge import enqueue_command
 
-        node_id = endpoint or manifest["device_id"]
-        ok, res = enqueue_command(node_id, clean_action, value=payload)
-        return {"status": "ok" if ok else "error", "device_id": device_id, "result": res}
+        ok, res = enqueue_command(node_id, clean_action, value=coerced_payload)
+        return {
+            "status": "ok" if ok else "error",
+            "delivery": "in_process_queue",
+            "device_id": device_id,
+            "result": res,
+        }
 
     if proto == "home_assistant":
         from jarvis_core.smarthome_telemetry import call_home_assistant_service
 
         entity_id = endpoint or ""
         domain = entity_id.split(".", 1)[0] if "." in entity_id else "switch"
-        msg = call_home_assistant_service(domain, clean_action, entity_id, data=payload)
-        return {"status": "ok", "device_id": device_id, "result": msg}
+        msg = call_home_assistant_service(domain, clean_action, entity_id, data=coerced_payload)
+        ha_err_markers = (
+            "ยังไม่ได้รับการตั้งค่า",
+            "ไม่สามารถติดต่อ",
+            "พบความผิดปกติจาก Home Assistant",
+        )
+        failed = any(marker in str(msg) for marker in ha_err_markers)
+        return {
+            "status": "error" if failed else "ok",
+            "device_id": device_id,
+            "result": msg,
+        }
 
     return {
         "status": "registered_only",
@@ -518,6 +662,6 @@ def execute_device_action(
         "protocol": proto,
         "action": clean_action,
         "endpoint": endpoint,
-        "payload": payload,
+        "payload": coerced_payload,
         "message": f"บันทึกคำสั่ง '{clean_action}' สำหรับอุปกรณ์ '{manifest['name']}' ({proto}) เรียบร้อยแล้วครับ",
     }

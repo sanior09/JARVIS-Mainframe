@@ -920,8 +920,12 @@ def test_universal_device_onboarding_all_protocols_and_tool_gen():
         db_dir = os.path.join(td, "data")
         os.makedirs(db_dir, exist_ok=True)
         conn = sqlite3.connect(os.path.join(db_dir, "jarvis.db"))
-        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, action TEXT, content TEXT)")
-        conn.execute("CREATE TABLE knowledge_graph (id INTEGER PRIMARY KEY, entity_a TEXT, relation TEXT, entity_b TEXT, created_at REAL)")
+        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, action TEXT, content TEXT, tag TEXT)")
+        conn.execute(
+            "CREATE TABLE knowledge_graph ("
+            "id INTEGER PRIMARY KEY, entity_a TEXT NOT NULL, relation TEXT NOT NULL, entity_b TEXT NOT NULL, "
+            "valid_from REAL NOT NULL, valid_until REAL, confidence REAL DEFAULT 1.0, source TEXT, created_at REAL NOT NULL)"
+        )
         conn.commit()
         conn.close()
 
@@ -946,6 +950,9 @@ def test_universal_device_onboarding_all_protocols_and_tool_gen():
             hot_reload_fn=lambda: reloaded.append(True),
         )
         assert res_ar["status"] == "ok"
+        assert res_ar["db_recorded"] is True
+        assert res_ar["hot_reloaded"] is True
+        assert res_ar["warnings"] == []
         assert res_ar["device"]["device_id"] == "ar_glasses_01"
         assert os.path.exists(res_ar["manifest_path"])
         assert os.path.exists(res_ar["doc_path"])
@@ -1010,6 +1017,128 @@ def test_universal_device_onboarding_all_protocols_and_tool_gen():
     assert intent_router.analyze_system_1_routing("เพิ่มอุปกรณ์แว่น AR ตัวใหม่") is False
     assert intent_router.analyze_system_1_routing("รายการอุปกรณ์") is False
     iot_bridge.reset_for_tests()
+
+
+def test_device_onboarding_failure_loudness_and_subprocess_iot(caplog):
+    import json as _json
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from unittest.mock import patch
+    from jarvis_core import device_onboarding
+
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Broken DB schema MUST log a warning and return db_recorded=False (never fail silently!)
+        db_dir = os.path.join(td, "data")
+        os.makedirs(db_dir, exist_ok=True)
+        conn = sqlite3.connect(os.path.join(db_dir, "jarvis.db"))
+        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, action TEXT, content TEXT, tag TEXT)")
+        # Deliberately omit valid_from / created_at to simulate schema drift
+        conn.execute("CREATE TABLE knowledge_graph (id INTEGER PRIMARY KEY, entity_a TEXT, relation TEXT, entity_b TEXT)")
+        conn.commit()
+        conn.close()
+
+        with caplog.at_level("WARNING", logger="JARVIS.DeviceOnboarding"):
+            res = device_onboarding.register_new_device(
+                "drift_dev", "Drift Test", protocol="generic", base_dir=td
+            )
+        assert res["status"] == "ok"
+        assert res["db_recorded"] is False
+        assert "valid_from" in res["db_error"]
+        assert "คำเตือน" in res["message"]
+        assert any("DB record FAILED" in r.message for r in caplog.records)
+
+        # 2. Invalid action returns clean error dict (never unhandled ValueError)
+        bad_act = device_onboarding.execute_device_action("drift_dev", "!!!", base_dir=td)
+        assert bad_act["status"] == "error"
+
+        # 3. JSON string payload is parsed cleanly (matches smaller LLM outputs)
+        reg_str = device_onboarding.register_new_device(
+            "str_payload_dev", "String Payload Dev", protocol="generic", base_dir=td
+        )
+        assert reg_str["status"] == "ok"
+        sp_res = device_onboarding.execute_device_action(
+            "str_payload_dev", "status", payload='{"brightness": 75}', base_dir=td
+        )
+        assert sp_res["payload"] == {"brightness": 75}
+
+        # 4. Corrupt manifest logs warning and does not crash list_registered_devices
+        bad_json = os.path.join(td, "data", "devices", "corrupt.json")
+        with open(bad_json, "w", encoding="utf-8") as f:
+            f.write("{not-json")
+        assert all(d["device_id"] != "corrupt" for d in device_onboarding.list_registered_devices(base_dir=td))
+        assert any("Skipping unreadable manifest" in r.message for r in caplog.records)
+
+        # 5. Home Assistant error message MUST propagate status='error' (never fake 'ok')
+        device_onboarding.register_new_device(
+            "ha_lamp", "HA Lamp", protocol="home_assistant", endpoint="light.desk", base_dir=td
+        )
+        with patch(
+            "jarvis_core.smarthome_telemetry.call_home_assistant_service",
+            return_value="ระบบ Home Assistant ยังไม่ได้รับการตั้งค่า Access Token ครับท่าน",
+        ):
+            ha_res = device_onboarding.execute_device_action("ha_lamp", "turn_on", base_dir=td)
+            assert ha_res["status"] == "error"
+
+        # 6. Out-of-process CLI subprocess for iot_bridge:
+        #    (a) fails LOUDLY when mainframe HTTP server is offline (no silent dead-queue drop)
+        esp = device_onboarding.register_new_device(
+            "esp_sub", "ESP Subprocess", protocol="iot_bridge", endpoint="esp_node_sub",
+            capabilities=["relay_on", "relay_off"], base_dir=td,
+        )
+        env_down = dict(os.environ, JARVIS_PORT="59998", PYTHONPATH=ROOT_DIR)
+        proc_down = subprocess.run(
+            [sys.executable, esp["tool_path"], "--action", "relay_on"],
+            capture_output=True, text=True, timeout=10, env=env_down,
+        )
+        assert proc_down.returncode == 0
+        out_down = _json.loads(proc_down.stdout.strip())
+        assert out_down["status"] == "error"
+        assert out_down["delivery"] == "mainframe_http_failed"
+
+        #    (b) succeeds and delivers to live loopback /api/iot/command server WITH token header!
+        received = []
+
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length).decode("utf-8")
+                received.append({
+                    "path": self.path,
+                    "token": self.headers.get("X-JARVIS-IOT-TOKEN"),
+                    "body": _json.loads(body),
+                })
+                resp = _json.dumps({"status": "queued"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp)))
+                self.end_headers()
+                self.wfile.write(resp)
+
+            def log_message(self, format, *args):
+                return
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env_up = dict(os.environ, JARVIS_PORT=str(port), JARVIS_IOT_TOKEN="test_tok_123", PYTHONPATH=ROOT_DIR)
+            proc_up = subprocess.run(
+                [sys.executable, esp["tool_path"], "--action", "relay_on", "--payload", '{"pin": 2}'],
+                capture_output=True, text=True, timeout=10, env=env_up,
+            )
+            assert proc_up.returncode == 0
+            out_up = _json.loads(proc_up.stdout.strip())
+            assert out_up["status"] == "ok"
+            assert out_up["delivery"] == "mainframe_http"
+            assert len(received) == 1
+            assert received[0]["path"] == "/api/iot/command"
+            assert received[0]["token"] == "test_tok_123"
+            assert received[0]["body"] == {"device_id": "esp_node_sub", "action": "relay_on", "value": {"pin": 2}}
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 def test_zero_orphan_tools_prompt_awareness_and_thai_routing():

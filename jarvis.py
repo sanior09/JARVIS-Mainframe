@@ -6990,7 +6990,7 @@ def command_onboarded_device_api(device_id: str):
     res = execute_device_action(
         device_id=device_id,
         action=str(data.get("action") or "status"),
-        payload=data.get("payload") if isinstance(data.get("payload"), dict) else None,
+        payload=data.get("payload"),
         base_dir=BASE_DIR,
     )
     return jsonify(res), (200 if res.get("status") != "error" else 400)
@@ -7036,7 +7036,7 @@ def _exec_control_device_tool(args: dict) -> str:
     res = execute_device_action(
         device_id=str(args.get("device_id") or ""),
         action=str(args.get("action") or "status"),
-        payload=args.get("payload") if isinstance(args.get("payload"), dict) else None,
+        payload=args.get("payload"),
         base_dir=BASE_DIR,
     )
     return json.dumps(res, ensure_ascii=False)
