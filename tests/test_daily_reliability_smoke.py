@@ -1010,3 +1010,69 @@ def test_universal_device_onboarding_all_protocols_and_tool_gen():
     assert intent_router.analyze_system_1_routing("เพิ่มอุปกรณ์แว่น AR ตัวใหม่") is False
     assert intent_router.analyze_system_1_routing("รายการอุปกรณ์") is False
     iot_bridge.reset_for_tests()
+
+
+def test_zero_orphan_tools_prompt_awareness_and_thai_routing():
+    import re
+    from jarvis_core import intent_router
+    from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+    # 1. Every registered tool MUST have a real handler in jarvis.py, tool_dispatcher.py, or dynamic_tools/
+    reg_tools = [intent_router._get_tool_name(t) for t in TOOLS_DEFINITION]
+    assert len(reg_tools) == len(set(reg_tools)), "Duplicate tool names in tool_registry.py"
+
+    j_src = open(os.path.join(ROOT_DIR, "jarvis.py"), "r", encoding="utf-8").read()
+    td_src = open(os.path.join(ROOT_DIR, "jarvis_core", "tool_dispatcher.py"), "r", encoding="utf-8").read()
+    j_keys = set(re.findall(r'^\s+"([a-z0-9_]+)":\s*lambda\s+a:', j_src, flags=re.MULTILINE))
+    j_keys.update(re.findall(r'if name == "([a-z0-9_]+)"', j_src))
+    j_keys.update(re.findall(r'elif name == "([a-z0-9_]+)"', j_src))
+    td_keys = set(re.findall(r'name == "([a-z0-9_]+)"', td_src))
+    for m in re.findall(r'name in \(([^)]+)\)', td_src):
+        td_keys.update(re.findall(r'"([a-z0-9_]+)"', m))
+    dyn_dir = os.path.join(ROOT_DIR, "dynamic_tools")
+    dyn_tools = {fn[:-3] for fn in os.listdir(dyn_dir) if fn.endswith(".py") and not fn.startswith("__")} if os.path.isdir(dyn_dir) else set()
+    missing = [nm for nm in sorted(set(reg_tools)) if nm not in j_keys and nm not in td_keys and nm not in dyn_tools]
+    assert missing == [], f"Orphan tools without handlers: {missing}"
+
+    # 2. System prompt MUST declare all new capabilities & forbid AI-refusal excuses
+    m_sp = re.search(r"def generate_adaptive_system_prompt.*?(?=\ndef |\Z)", j_src, flags=re.DOTALL)
+    sp_txt = m_sp.group(0) if m_sp else ""
+    for tool_name in (
+        "skydive_mode", "desktop_copilot", "analyze_video_file", "live_video_stream",
+        "deep_product_research", "pull_research_wall", "close_research_wall",
+        "vision_hud_command", "send_lan_http_request",
+        "register_new_device", "list_devices", "control_registered_device",
+    ):
+        assert tool_name in sp_txt, f"System prompt missing awareness of {tool_name}"
+    assert "If you cannot see the user's screen, simply state" not in sp_txt
+    assert "ANTI-REFUSAL OVERRIDE" in sp_txt
+
+    # 3. Real-world Thai commands must route to System 2 with the right tool
+    cases = [
+        ("เปิดโหมดสกายไดฟ์", "skydive_mode"),
+        ("ช่วยชี้ปุ่มส่งงานหน่อย", "desktop_copilot"),
+        ("วงปุ่มนี้ให้ดูหน่อย", "desktop_copilot"),
+        ("สอนผมใช้ปุ่มนี้หน่อย", "desktop_copilot"),
+        ("ดูคลิป C:\\Videos\\test.mp4 ให้หน่อย", "analyze_video_file"),
+        ("แชร์หน้าจอให้จาร์วิสดูสด", "live_video_stream"),
+        ("หยุดแชร์จอ", "live_video_stream"),
+        ("สแกนของชิ้นนี้แล้วหารีวิวใน tiktok youtube ให้หน่อย", "deep_product_research"),
+        ("เอาข้อมูลเรื่อง ESP32 มากางให้ดูหน่อย", "pull_research_wall"),
+        ("ปิดการ์ดบนจอทั้งหมด", "close_research_wall"),
+        ("วงคีย์บอร์ดในกล้องให้หน่อย", "vision_hud_command"),
+        ("ยิงข้อมูลไปที่ 192.168.1.150 ให้หน่อย", "send_lan_http_request"),
+        ("เพิ่มเครื่องปริ้น 3D เข้าไปหน่อย", "register_new_device"),
+        ("เชื่อมทีวีเครื่องใหม่ให้หน่อย", "register_new_device"),
+        ("จำบอร์ด Arduino ตัวนี้ไว้หน่อย", "register_new_device"),
+        ("ตอนนี้เชื่อมอุปกรณ์อะไรไว้บ้าง", "list_devices"),
+        ("สั่งเปิดไฟ LED บนแว่น AR", "control_registered_device"),
+    ]
+    for phrase, expected in cases:
+        assert intent_router.analyze_system_1_routing(phrase) is False, f"Wrongly hit S1: {phrase}"
+        selected = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools(phrase, TOOLS_DEFINITION)}
+        assert expected in selected, f"'{phrase}' missing '{expected}' in {sorted(selected)}"
+
+    # 4. Hot-reloaded dynamic tools (`is_dynamic=True`) must ALWAYS pass through intent_router
+    fake_dyn = {"type": "function", "is_dynamic": True, "function": {"name": "device_my_robot", "description": "test", "parameters": {}}}
+    picked = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("สวัสดีครับ", list(TOOLS_DEFINITION) + [fake_dyn])}
+    assert "device_my_robot" in picked

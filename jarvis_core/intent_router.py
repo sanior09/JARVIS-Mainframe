@@ -89,16 +89,21 @@ _KEYWORD_TOOL_MAPPING: Dict[str, List[str]] = {
     "อันนี้คืออะไร": ["deep_product_research", "vision_hud_command"],
 
     # หน้าจอ เมาส์ คีย์บอร์ด และ GUI Control / Skydive Hybrid Desktop Copilot
-    "หน้าจอ": ["desktop_copilot", "take_screenshot", "analyze_desktop_screen_operation", "gui_get_screen_info", "analyze_hud_object"],
+    "หน้าจอ": ["desktop_copilot", "live_video_stream", "take_screenshot", "analyze_desktop_screen_operation", "gui_get_screen_info", "analyze_hud_object"],
     "จอ": ["desktop_copilot", "take_screenshot", "gui_get_screen_info"],
     "ชี้ให้": ["desktop_copilot"],
+    "ชี้ปุ่ม": ["desktop_copilot"],
     "ชี้เป้า": ["desktop_copilot"],
+    "ช่วยชี้": ["desktop_copilot"],
     "อยู่ตรงไหน": ["desktop_copilot"],
     "กดตรงไหน": ["desktop_copilot"],
     "คลิกตรงไหน": ["desktop_copilot"],
     "วงให้": ["desktop_copilot"],
+    "วงปุ่ม": ["desktop_copilot"],
     "วงกลมให้": ["desktop_copilot"],
     "สอนกด": ["desktop_copilot"],
+    "สอนใช้": ["desktop_copilot"],
+    "สอนผม": ["desktop_copilot"],
     "ล้างวง": ["desktop_copilot"],
     "show me": ["desktop_copilot"],
     "skydive": ["skydive_mode", "desktop_copilot"],
@@ -183,9 +188,13 @@ _KEYWORD_TOOL_MAPPING: Dict[str, List[str]] = {
     "สรุปวิดีโอ": ["analyze_video_file"],
     "สตรีมจอ": ["live_video_stream"],
     "แชร์จอ": ["live_video_stream"],
+    "แชร์หน้าจอ": ["live_video_stream"],
     "ดูจอสด": ["live_video_stream"],
+    "ดูหน้าจอสด": ["live_video_stream"],
+    "ให้ดูจอ": ["live_video_stream"],
     "สตรีมกล้อง": ["live_video_stream"],
     "หยุดสตรีม": ["live_video_stream"],
+    "หยุดแชร์": ["live_video_stream"],
     "วิดีโอ": ["analyze_video_file", "auto_video_subtitle", "control_capcut"],
     "วิดีโอนี้": ["analyze_video_file", "auto_video_subtitle", "control_capcut"],
     "คลิป": ["analyze_video_file", "auto_video_subtitle", "control_capcut"],
@@ -314,10 +323,19 @@ _KEYWORD_TOOL_MAPPING: Dict[str, List[str]] = {
     "คลัง": ["manage_lab_inventory", "pull_research_wall"],
     "อุปกรณ์": ["manage_lab_inventory", "send_lan_http_request", "list_devices", "register_new_device", "control_registered_device"],
     "เพิ่มอุปกรณ์": ["register_new_device"],
+    "เพิ่มเครื่อง": ["register_new_device"],
+    "เครื่องปริ้น": ["register_new_device", "control_registered_device"],
+    "3d printer": ["register_new_device", "control_registered_device"],
     "ลงทะเบียนอุปกรณ์": ["register_new_device"],
     "เชื่อมอุปกรณ์": ["register_new_device", "control_registered_device"],
+    "เชื่อมทีวี": ["register_new_device", "control_registered_device"],
+    "เชื่อมเข้า": ["register_new_device"],
+    "ทีวี": ["register_new_device", "control_registered_device"],
+    "arduino": ["register_new_device", "control_registered_device", "flash_esp32_firmware"],
+    "จำบอร์ด": ["register_new_device"],
     "จดจำอุปกรณ์": ["register_new_device"],
     "อุปกรณ์ใหม่": ["register_new_device"],
+    "ต่อกับ": ["register_new_device", "control_registered_device"],
     "รายการอุปกรณ์": ["list_devices"],
     "สั่งอุปกรณ์": ["control_registered_device"],
     "แว่น ar": ["register_new_device", "control_registered_device"],
@@ -538,7 +556,9 @@ def get_relevant_tools(user_text: str, all_tools: Sequence[Any]) -> List[Any]:
     seen = set()
     for t in all_tools:
         nm = _get_tool_name(t)
-        if nm in selected_tool_names and nm not in seen:
+        # Always pass hot-reloaded dynamic tools (e.g. device_<id> adapters) so newly learned devices stay reachable
+        is_dyn = bool(isinstance(t, dict) and t.get("is_dynamic"))
+        if (nm in selected_tool_names or is_dyn) and nm not in seen:
             seen.add(nm)
             res.append(t)
     return res
@@ -567,9 +587,9 @@ _STRICT_ACTION_KEYWORDS = (
     # ROSE Native HUD, Skydive Hybrid Copilot & Deep Product Intel
     "กางข้อมูล", "กางการ์ด", "แสดงการ์ด", "ปิดการ์ด", "เคลียร์การ์ด", "research wall",
     "ค้นลึก", "รีวิวสินค้า", "รีวิว", "วงวัตถุ", "ไฮไลท์", "highlight", "ตีกรอบ",
-    "ชี้ให้", "ชี้เป้า", "อยู่ตรงไหน", "กดตรงไหน", "คลิกตรงไหน", "วงให้", "สอนกด", "ล้างวง", "show me", "skydive", "สกายไดฟ์",
-    "วิเคราะห์วิดีโอ", "วิเคราะห์คลิป", "สรุปคลิป", "สรุปวิดีโอ", "ดูคลิป", "สตรีมจอ", "แชร์จอ", "ดูจอสด", "หยุดสตรีม",
-    "เพิ่มอุปกรณ์", "ลงทะเบียนอุปกรณ์", "เชื่อมอุปกรณ์", "จดจำอุปกรณ์", "รายการอุปกรณ์", "สั่งอุปกรณ์", "แว่น ar", "register device",
+    "ชี้ให้", "ชี้ปุ่ม", "ชี้เป้า", "ช่วยชี้", "อยู่ตรงไหน", "กดตรงไหน", "คลิกตรงไหน", "วงให้", "วงปุ่ม", "สอนกด", "สอนใช้", "สอนผม", "ล้างวง", "show me", "skydive", "สกายไดฟ์",
+    "วิเคราะห์วิดีโอ", "วิเคราะห์คลิป", "สรุปคลิป", "สรุปวิดีโอ", "ดูคลิป", "สตรีมจอ", "แชร์จอ", "แชร์หน้าจอ", "ดูจอสด", "ดูหน้าจอสด", "หยุดสตรีม", "หยุดแชร์",
+    "เพิ่มอุปกรณ์", "เพิ่มเครื่อง", "ลงทะเบียนอุปกรณ์", "เชื่อมอุปกรณ์", "เชื่อมทีวี", "เชื่อมเข้า", "จำบอร์ด", "จดจำอุปกรณ์", "รายการอุปกรณ์", "สั่งอุปกรณ์", "แว่น ar", "register device",
     # รูปภาพ กล้อง และการมองเห็นหน้าจอ
     "รูป", "ภาพ", "รูปภาพ", "วาด", "วาดรูป", "วาดภาพ", "สร้างรูป", "สร้างภาพ", "เสกรูป",
     "หารูป", "ขอรูป", "ดูรูป", "image", "photo", "picture", "วอลเปเปอร์", "wallpaper",

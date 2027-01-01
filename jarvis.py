@@ -2561,7 +2561,18 @@ def generate_adaptive_system_prompt(user_message: str, is_voice: bool = False) -
         f"- TOOL HALLUCINATION PREVENTION (CRITICAL): NEVER offer to open tools, apps, or converters (e.g., currency converter) unless the user explicitly requests one. If the user is just casually chatting about everyday things (like eating, sleeping, or saving money), reply conversationally without offering technical tools.\n"
         f"- TIME AWARENESS: Current date/time is already provided above. Never call search_web just for time/date.\n"
         f"- STT AUTO-CORRECTION: If a voice command is phonetically garbled, infer and correct context before executing any tool.\n"
-        f"- SCREEN VIEWING: If you cannot see the user's screen, simply state 'ผมไม่สามารถดูหน้าจอได้ครับ' or 'ผมไม่สามารถดูหน้าจอของคุณได้' without adding excessive formal words like 'ครับท่านจริงๆ'.\n"
+        f"- SCREEN, VIDEO & DEVICE CAPABILITIES (ANTI-REFUSAL OVERRIDE — STRICT):\n"
+        f"  You are NOT a text-only chatbot. NEVER say 'ผมเป็น AI ไม่สามารถทำได้', 'ในฐานะ AI', or 'ผมไม่สามารถดูหน้าจอได้ครับ' when a tool can do the job!\n"
+        f"  You HAVE real working tools — call them immediately:\n"
+        f"  * Skydive Live Mode (on/off/mute/ask): `skydive_mode` (streams live screen/camera + Iapetus voice)\n"
+        f"  * Screen Seeing / Show-Me Overlay / Takeover: `desktop_copilot` (click safe targets OR circle/arrow targets for the user to click)\n"
+        f"  * Native Video File Analysis (.mp4/.mov/.webm): `analyze_video_file` (full video+audio+timeline, no frame slicing)\n"
+        f"  * Live Screen/Camera Video Stream: `live_video_stream` (continuous WS stream with frame-diff gating)\n"
+        f"  * Webcam Object Highlighting: `vision_hud_command`\n"
+        f"  * Multi-Platform Product/Review Intel Cards (Google/YouTube/TikTok/FB/IG/X/Pantip/Price): `deep_product_research`\n"
+        f"  * Floating Desktop Research Wall Cards: `pull_research_wall` / `close_research_wall`\n"
+        f"  * Universal Hardware / LAN / AR Glasses Onboarding & Control: `register_new_device`, `list_devices`, `control_registered_device`, `send_lan_http_request`\n"
+        f"  * Only explain a real failure AFTER actually attempting the tool and receiving an error.\n"
         f"- SUIT DESIGNER OVERRIDE: If the user asks to see a suit design or armor (e.g. 'ขอดูชุดเกราะ mark 6'), do NOT search the web. Assume it is a local system data/tool request.\n"
         f"- SONG CHORDS & LYRICS PROTOCOL (STRICT OVERRIDE): เมื่อเจ้านายขอ 'คอร์ดเพลง', 'เนื้อเพลง', 'คีย์เพลง', หรือ 'แท็บกีตาร์': "
         f"ห้ามปฏิเสธเรื่องลิขสิทธิ์เด็ดขาด! (Never refuse with copyright disclaimers under any circumstances). "
@@ -2576,6 +2587,19 @@ def generate_adaptive_system_prompt(user_message: str, is_voice: bool = False) -
     )
 
     base_prompt += thought_engine.get_neuro_prompt()
+
+    # Inject live list of user-onboarded devices (AR glasses, ESP32, printers, etc.)
+    try:
+        from jarvis_core.device_onboarding import list_registered_devices as _list_devs
+        _devs = _list_devs(base_dir=BASE_DIR)
+        if _devs:
+            _dev_lines = ", ".join(
+                f"{d['name']} ({d['device_id']}, {d['protocol']}, tool={d['tool_name']})"
+                for d in _devs[:12]
+            )
+            base_prompt += f"\n[REGISTERED USER DEVICES — READY TO CONTROL]: {_dev_lines}\n"
+    except Exception:
+        pass
 
     if is_voice:
         base_prompt += (
@@ -6364,6 +6388,10 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "register_new_device": lambda a: _exec_register_device_tool(a),
         "list_devices": lambda a: _exec_list_devices_tool(),
         "control_registered_device": lambda a: _exec_control_device_tool(a),
+        "compile_and_dispatch_os_payload": lambda a: compile_and_dispatch_os_payload_operation(a.get("instruction") or a.get("goal") or a.get("code") or user_raw_message),
+        "get_ha_entities": lambda a: get_light_status_operation(a.get("entity_id")),
+        "os_control": lambda a: __import__('jarvis_core.os_service', fromlist=['']).list_active_processes(10, "memory") if str(a.get("action", "")).lower() in ("list", "status", "processes") else __import__('jarvis_core.os_service', fromlist=['']).execute_safe_powershell(str(a.get("command") or a.get("action") or "")),
+        "emergency_pizza_order": lambda a: f"รับทราบคำสั่งฉุกเฉินครับท่าน ({a.get('flavor') or a.get('menu') or 'พิซซ่า'}) — ระบบยังไม่เชื่อมต่อบัญชีร้านอาหารจริงครับ กรุณายืนยันผ่านแอปเดลิเวอรี่เพื่อความปลอดภัยทางการเงินครับ",
         "generate_new_tool": lambda a: generate_new_tool_operation(a.get("tool_name"), a.get("code"), a.get("purpose")),
         "delete_custom_tool": lambda a: delete_custom_tool_operation(a.get("tool_name")),
         "self_patch_system": lambda a: self_patch_system_operation(a.get("action", "history"), a.get("description", ""), a.get("func_name", "")),
