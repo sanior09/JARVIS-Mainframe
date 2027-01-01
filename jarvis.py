@@ -6361,6 +6361,9 @@ def execute_tool_call(tool_call, project_path, user_raw_message=""):
         "deep_product_research": lambda a: _exec_deep_product_research_tool(a),
         "close_research_wall": lambda a: _exec_close_research_wall_tool(),
         "send_lan_http_request": lambda a: _exec_lan_http_tool(a),
+        "register_new_device": lambda a: _exec_register_device_tool(a),
+        "list_devices": lambda a: _exec_list_devices_tool(),
+        "control_registered_device": lambda a: _exec_control_device_tool(a),
         "generate_new_tool": lambda a: generate_new_tool_operation(a.get("tool_name"), a.get("code"), a.get("purpose")),
         "delete_custom_tool": lambda a: delete_custom_tool_operation(a.get("tool_name")),
         "self_patch_system": lambda a: self_patch_system_operation(a.get("action", "history"), a.get("description", ""), a.get("func_name", "")),
@@ -6917,6 +6920,98 @@ def iot_devices_status_api():
     """List all registered ESP32/IoT nodes, latest metrics, and alerts."""
     from jarvis_core.iot_bridge import get_devices_snapshot
     return jsonify(get_devices_snapshot())
+
+
+@app.route('/api/devices', methods=['GET'])
+def list_onboarded_devices_api():
+    """List all self-onboarded hardware/devices J.A.R.V.I.S. has learned."""
+    from jarvis_core.device_onboarding import list_registered_devices
+    devs = list_registered_devices(base_dir=BASE_DIR)
+    return jsonify({"count": len(devs), "devices": devs})
+
+
+@app.route('/api/devices', methods=['POST'])
+def register_onboarded_device_api():
+    """Register a new hardware device and hot-reload its dynamic adapter tool."""
+    from jarvis_core.device_onboarding import register_new_device
+    data = request.get_json(silent=True) or {}
+    try:
+        res = register_new_device(
+            device_id=str(data.get("device_id") or data.get("name") or ""),
+            name=str(data.get("name") or data.get("device_id") or ""),
+            device_type=str(data.get("device_type") or "custom_gadget"),
+            protocol=str(data.get("protocol") or "lan_http"),
+            endpoint=str(data.get("endpoint") or ""),
+            capabilities=data.get("capabilities"),
+            description=str(data.get("description") or ""),
+            notes=str(data.get("notes") or ""),
+            dry_run_probe=bool(data.get("dry_run_probe", False)),
+            base_dir=BASE_DIR,
+            hot_reload_fn=load_dynamic_tools,
+        )
+        return jsonify(res), 201
+    except Exception as exc:
+        return jsonify({"status": "error", "error": str(exc)}), 400
+
+
+@app.route('/api/devices/<device_id>/command', methods=['POST'])
+def command_onboarded_device_api(device_id: str):
+    """Execute an action on any registered device."""
+    from jarvis_core.device_onboarding import execute_device_action
+    data = request.get_json(silent=True) or {}
+    res = execute_device_action(
+        device_id=device_id,
+        action=str(data.get("action") or "status"),
+        payload=data.get("payload") if isinstance(data.get("payload"), dict) else None,
+        base_dir=BASE_DIR,
+    )
+    return jsonify(res), (200 if res.get("status") != "error" else 400)
+
+
+def _exec_register_device_tool(args: dict) -> str:
+    from jarvis_core.device_onboarding import register_new_device
+    from modules.native_hud_windows import notify_island
+    try:
+        res = register_new_device(
+            device_id=str(args.get("device_id") or args.get("name") or ""),
+            name=str(args.get("name") or args.get("device_id") or ""),
+            device_type=str(args.get("device_type") or "custom_gadget"),
+            protocol=str(args.get("protocol") or "lan_http"),
+            endpoint=str(args.get("endpoint") or ""),
+            capabilities=args.get("capabilities"),
+            description=str(args.get("description") or ""),
+            notes=str(args.get("notes") or ""),
+            dry_run_probe=bool(args.get("dry_run_probe", False)),
+            base_dir=BASE_DIR,
+            hot_reload_fn=load_dynamic_tools,
+        )
+        notify_island("Device Learned!", res["message"][:130], icon="🔌")
+        return res["message"]
+    except Exception as exc:
+        return f"ลงทะเบียนอุปกรณ์ไม่สำเร็จ: {exc}"
+
+
+def _exec_list_devices_tool() -> str:
+    from jarvis_core.device_onboarding import list_registered_devices
+    devs = list_registered_devices(base_dir=BASE_DIR)
+    if not devs:
+        return "ยังไม่มีอุปกรณ์ที่ลงทะเบียนไว้ครับท่าน — แค่บอกชื่อ IP และคำสั่งของอุปกรณ์ใหม่ ระบบจะจำและสร้างเครื่องมือให้เองทันทีครับ"
+    lines = [
+        f"• {d['name']} (`{d['device_id']}`) [{d['protocol']}] → tool: `{d['tool_name']}` ({', '.join((d.get('capabilities') or {}).keys())})"
+        for d in devs
+    ]
+    return f"อุปกรณ์ที่ J.A.R.V.I.S. รู้จักทั้งหมด {len(devs)} เครื่อง:\n" + "\n".join(lines)
+
+
+def _exec_control_device_tool(args: dict) -> str:
+    from jarvis_core.device_onboarding import execute_device_action
+    res = execute_device_action(
+        device_id=str(args.get("device_id") or ""),
+        action=str(args.get("action") or "status"),
+        payload=args.get("payload") if isinstance(args.get("payload"), dict) else None,
+        base_dir=BASE_DIR,
+    )
+    return json.dumps(res, ensure_ascii=False)
 
 
 def _exec_vision_hud_tool(args: dict) -> str:

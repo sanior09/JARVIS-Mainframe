@@ -1435,6 +1435,89 @@ TOOLS_DEFINITION = [
                 "required": ["action"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "register_new_device",
+            "description": "สอน/ลงทะเบียนอุปกรณ์ใหม่ทุกชนิดให้ J.A.R.V.I.S. รู้จักและควบคุมได้เอง (แว่น AR, ESP32, Raspberry Pi, Smart TV, จอ LED, เครื่องพิมพ์ 3D, กล้อง IP, Serial/COM, Home Assistant หรืออุปกรณ์ LAN ใดๆ) ระบบจะสร้าง Device Manifest, คู่มือ docs/devices/, บันทึกความจำ/Knowledge Graph และสร้าง Dynamic Tool ให้เรียกใช้ได้ทันทีโดยไม่ต้องรีสตาร์ท",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {
+                        "type": "string",
+                        "description": "รหัสอุปกรณ์สั้นภาษาอังกฤษตัวพิมพ์เล็ก เช่น 'ar_glasses_01', 'esp32_desk', 'led_matrix'"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "ชื่อเรียกอุปกรณ์ เช่น 'แว่น AR ของซาเนียร์'"
+                    },
+                    "device_type": {
+                        "type": "string",
+                        "description": "ประเภท เช่น ar_glasses, microcontroller, smart_light, tv, camera, printer, robot"
+                    },
+                    "protocol": {
+                        "type": "string",
+                        "enum": ["lan_http", "iot_bridge", "home_assistant", "serial", "websocket", "rtsp", "generic"],
+                        "description": "ช่องทางเชื่อมต่ออุปกรณ์"
+                    },
+                    "endpoint": {
+                        "type": "string",
+                        "description": "URL วง LAN ส่วนตัว (เช่น http://192.168.1.150), node_id (iot_bridge), entity_id (HA), หรือ COM3 (serial)"
+                    },
+                    "capabilities": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "รายการคำสั่งที่อุปกรณ์รองรับ เช่น ['display', 'camera', 'battery', 'status']"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "รายละเอียดเพิ่มเติมหรือสเปกของอุปกรณ์"
+                    },
+                    "dry_run_probe": {
+                        "type": "boolean",
+                        "description": "ตั้ง true เพื่อยิง GET ทดสอบว่าอุปกรณ์ LAN ตอบสนองจริง"
+                    }
+                },
+                "required": ["device_id", "name", "protocol"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_devices",
+            "description": "แสดงรายการอุปกรณ์ทั้งหมดที่ J.A.R.V.I.S. เคยเรียนรู้และลงทะเบียนไว้ พร้อมโปรโตคอล สถานะ และคำสั่งที่รองรับ",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "control_registered_device",
+            "description": "ส่งคำสั่งควบคุมไปยังอุปกรณ์ใดก็ได้ที่ลงทะเบียนไว้ผ่าน register_new_device (รองรับ LAN HTTP, IoT Bridge, Home Assistant ฯลฯ)",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "device_id": {
+                        "type": "string",
+                        "description": "รหัสอุปกรณ์ที่ลงทะเบียนไว้"
+                    },
+                    "action": {
+                        "type": "string",
+                        "description": "ชื่อคำสั่ง เช่น display, relay_on, turn_on, status"
+                    },
+                    "payload": {
+                        "type": "object",
+                        "description": "(Optional) ข้อมูล JSON เพิ่มเติม เช่น {'text': 'Hello'}"
+                    }
+                },
+                "required": ["device_id", "action"]
+            }
+        }
     }
 ]
 

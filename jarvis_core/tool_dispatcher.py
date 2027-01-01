@@ -232,6 +232,32 @@ def execute_tool_call(tool_call: dict, project_path: str = "", user_raw_message:
             return {"ok": ok, "status": get_live_video_stream_status()}
         return get_live_video_stream_status()
 
+    elif name == "register_new_device":
+        from jarvis_core.device_onboarding import register_new_device
+        return register_new_device(
+            device_id=str(args.get("device_id") or args.get("name") or ""),
+            name=str(args.get("name") or args.get("device_id") or ""),
+            device_type=str(args.get("device_type") or "custom_gadget"),
+            protocol=str(args.get("protocol") or "lan_http"),
+            endpoint=str(args.get("endpoint") or ""),
+            capabilities=args.get("capabilities"),
+            description=str(args.get("description") or ""),
+            notes=str(args.get("notes") or ""),
+            dry_run_probe=bool(args.get("dry_run_probe", False)),
+        )
+
+    elif name == "list_devices":
+        from jarvis_core.device_onboarding import list_registered_devices
+        return {"devices": list_registered_devices()}
+
+    elif name == "control_registered_device":
+        from jarvis_core.device_onboarding import execute_device_action
+        return execute_device_action(
+            device_id=str(args.get("device_id") or ""),
+            action=str(args.get("action") or "status"),
+            payload=args.get("payload") if isinstance(args.get("payload"), dict) else None,
+        )
+
     elif name == "get_screen_info" or name == "gui_get_screen_info":
         with GUI_ACTION_LOCK:
             agent = get_computer_agent()

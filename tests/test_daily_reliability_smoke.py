@@ -58,6 +58,7 @@ def test_core_files_compile():
         os.path.join("jarvis_core", "cognitive", "thought_engine.py"),
         os.path.join("jarvis_core", "desktop_copilot.py"),
         os.path.join("jarvis_core", "video_intel.py"),
+        os.path.join("jarvis_core", "device_onboarding.py"),
         os.path.join("modules", "jarvis_slm_bridge.py"),
         os.path.join("modules", "jarvis_screen_takeover.py"),
         os.path.join("modules", "jarvis_screen_takeover_overlay.py"),
@@ -906,3 +907,106 @@ def test_native_video_intel_files_api_and_live_stream_contract():
     player.set_muted(True)
     assert player.is_muted() is True
     assert player._queue.empty() is True
+
+
+def test_universal_device_onboarding_all_protocols_and_tool_gen():
+    import importlib.util
+    from jarvis_core import device_onboarding, intent_router, iot_bridge
+    from jarvis_core.tool_registry import TOOLS_DEFINITION
+
+    iot_bridge.reset_for_tests()
+    with tempfile.TemporaryDirectory() as td:
+        # Prepare a minimal jarvis.db to verify memory + knowledge_graph auto-logging
+        db_dir = os.path.join(td, "data")
+        os.makedirs(db_dir, exist_ok=True)
+        conn = sqlite3.connect(os.path.join(db_dir, "jarvis.db"))
+        conn.execute("CREATE TABLE memories (id INTEGER PRIMARY KEY, action TEXT, content TEXT)")
+        conn.execute("CREATE TABLE knowledge_graph (id INTEGER PRIMARY KEY, entity_a TEXT, relation TEXT, entity_b TEXT, created_at REAL)")
+        conn.commit()
+        conn.close()
+
+        # 1. SSRF Guard blocks public IP & cloud metadata on onboarding
+        for bad_ep in ("http://8.8.8.8/api", "http://169.254.169.254/latest/meta-data/"):
+            with pytest.raises(PermissionError):
+                device_onboarding.register_new_device(
+                    "evil_box", "Evil Box", protocol="lan_http", endpoint=bad_ep, base_dir=td
+                )
+
+        # 2. Onboard DIY AR Glasses (LAN HTTP)
+        reloaded = []
+        res_ar = device_onboarding.register_new_device(
+            device_id="AR Glasses 01",
+            name="แว่น AR ซาเนียร์",
+            device_type="ar_glasses",
+            protocol="lan_http",
+            endpoint="http://192.168.1.180",
+            capabilities=["display", "camera", "battery"],
+            description="DIY ESP32-S3 AR Glasses",
+            base_dir=td,
+            hot_reload_fn=lambda: reloaded.append(True),
+        )
+        assert res_ar["status"] == "ok"
+        assert res_ar["device"]["device_id"] == "ar_glasses_01"
+        assert os.path.exists(res_ar["manifest_path"])
+        assert os.path.exists(res_ar["doc_path"])
+        assert os.path.exists(res_ar["tool_path"])
+        assert reloaded == [True]
+
+        # Generated dynamic tool must import cleanly and expose TOOL_SCHEMA + execute()
+        spec = importlib.util.spec_from_file_location("device_ar_glasses_01", res_ar["tool_path"])
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        assert mod.TOOL_SCHEMA["function"]["name"] == "device_ar_glasses_01"
+        assert callable(mod.execute)
+
+        # Execute LAN HTTP action via universal dispatcher
+        sent = []
+        act_res = device_onboarding.execute_device_action(
+            "ar_glasses_01",
+            "display",
+            payload={"text": "HUD Online"},
+            base_dir=td,
+            lan_sender_fn=lambda **kw: sent.append(kw) or {"status": "ok"},
+        )
+        assert act_res["status"] == "ok"
+        assert sent[0]["url"] == "http://192.168.1.180/api/display"
+
+        # 3. Onboard ESP32 (IoT Bridge) & 3D Printer (Serial)
+        device_onboarding.register_new_device(
+            "esp32_desk", "ESP32 โต๊ะทำงาน", "microcontroller", "iot_bridge",
+            endpoint="esp32_desk_01", capabilities=["relay_on", "relay_off"], base_dir=td
+        )
+        iot_res = device_onboarding.execute_device_action("esp32_desk", "relay_on", base_dir=td)
+        assert iot_res["status"] == "ok"
+
+        device_onboarding.register_new_device(
+            "ender3", "3D Printer", "printer", "serial",
+            endpoint="COM4", capabilities=["status"], base_dir=td
+        )
+        assert len(device_onboarding.list_registered_devices(base_dir=td)) == 3
+
+        # Verify invalid serial port is rejected
+        with pytest.raises(PermissionError):
+            device_onboarding.register_new_device(
+                "bad_ser", "Bad Serial", protocol="serial", endpoint="; rm -rf /", base_dir=td
+            )
+
+        # Verify Memory + Knowledge Graph entries created
+        conn = sqlite3.connect(os.path.join(db_dir, "jarvis.db"))
+        assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 3
+        assert conn.execute("SELECT COUNT(*) FROM knowledge_graph").fetchone()[0] == 3
+        conn.close()
+
+        # Verify clean unregister
+        unreg = device_onboarding.unregister_device("ar_glasses_01", base_dir=td)
+        assert unreg["status"] == "ok" and len(unreg["removed"]) == 3
+        assert device_onboarding.get_device("ar_glasses_01", base_dir=td) is None
+
+    # 4. Intent router wiring
+    r_add = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("เพิ่มอุปกรณ์แว่น AR ตัวใหม่", TOOLS_DEFINITION)}
+    r_list = {intent_router._get_tool_name(t) for t in intent_router.get_relevant_tools("ขอดูรายการอุปกรณ์ทั้งหมด", TOOLS_DEFINITION)}
+    assert "register_new_device" in r_add
+    assert "list_devices" in r_list
+    assert intent_router.analyze_system_1_routing("เพิ่มอุปกรณ์แว่น AR ตัวใหม่") is False
+    assert intent_router.analyze_system_1_routing("รายการอุปกรณ์") is False
+    iot_bridge.reset_for_tests()
