@@ -11641,6 +11641,7 @@ def internal_alert_endpoint():
 
 
 @app.route('/api/where_am_i', methods=['POST'])
+@app.route('/api/mobile/where_am_i', methods=['POST'])
 def where_am_i_endpoint():
     """Identify the location or object in an image submitted by the client.
 
