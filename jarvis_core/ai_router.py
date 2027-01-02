@@ -283,16 +283,11 @@ def call_groq_model(
         kwargs["tool_choice"] = "auto"
 
     if has_image:
-        candidate_list = [
-            os.getenv("GROQ_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct"),
-            "meta-llama/llama-4-scout-17b-16e-instruct",
-            "meta-llama/llama-4-maverick-17b-128e-instruct",
-        ]
-        seen_v: set[str] = set()
-        candidate_list = [
-            m for m in candidate_list
-            if m and "llama-3.2-" not in m and not (m in seen_v or seen_v.add(m))
-        ]
+        groq_vision_env = (os.getenv("GROQ_VISION_MODEL") or "").strip()
+        if not groq_vision_env:
+            logger.info("[GROQ VISION] No GROQ_VISION_MODEL configured (llama-4-scout/maverick removed); routing image directly to Gemini Vision.")
+            return call_gemini_fallback(messages, tools=tools)
+        candidate_list = [groq_vision_env]
     else:
         model_candidates = [
             selected_model,
@@ -563,12 +558,12 @@ def call_gemini_fallback(
             if gemini_tools:
                 config.tools = gemini_tools
                 
-            _gem_primary = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+            _gem_primary = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
             _gem_candidates = list(dict.fromkeys([
                 _gem_primary,
-                "gemini-2.5-flash",
                 "gemini-3.5-flash-lite",
                 "gemini-3.1-flash-lite",
+                "gemini-2.5-flash",
             ]))
             response = None
             _last_gem_err = None

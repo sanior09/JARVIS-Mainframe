@@ -41,7 +41,7 @@ class HybridSTTEngine:
     local_compute_type: str = "int8"
 
     # Targeted domain vocabulary prompt for Thai speech (Keywords only to prevent Whisper prompt continuation hallucination)
-    VOCABULARY_PROMPT: str = "จาร์วิส, Jarvis, AI, ระบบผู้ช่วย, เซิร์ฟเวอร์, โค้ด, บอร์ด, อะคริลิค, รีเลย์, Python, พลังงาน, วิเคราะห์, หน้าจอ"
+    VOCABULARY_PROMPT: str = "จาร์วิส, Jarvis, เจ้านาย, AI, ระบบผู้ช่วย, เซิร์ฟเวอร์, โค้ด, บอร์ด, อะคริลิค, รีเลย์, Python, พลังงาน, วิเคราะห์, หน้าจอ, สถานะ, คอม, สแกน, แว่น, กีตาร์, กาแฟดำ, โทร, วางสาย, ปิดเครื่อง"
 
     def __new__(cls) -> HybridSTTEngine:
         if cls._instance is None:
@@ -160,21 +160,24 @@ class HybridSTTEngine:
         boilerplate_substrings = [
             "โปรดติดตามตอนต่อไป", "ติดตามตอนต่อไป", "ติดตามชมตอนต่อไป", "จบตอน",
             "ซับไทยโดย", "แปลโดย", "กดไลค์", "กดแชร์", "กดติดตาม", "subscribe",
-            "ขอบคุณสำหรับการรับชม", "ขอบคุณที่รับชม", "สำหรับวันนี้ขอลาไปก่อน",
+            "ขอบคุณสำหรับการรับชม", "ขอบคุณที่รับชม", "ขอบคุณที่ดู", "ขอบพระคุณที่รับชม",
+            "สำหรับวันนี้ขอลาไปก่อน", "สวัสดีทุกคน",
             "พบกันใหม่คลิปหน้า", "พบกันใหม่", "amaraorg", "subtitles", "สนับสนุนช่อง",
             "สั่งงานทั่วไปและถามตอบ", "บทสนทนาภาษาไทย", "กับผู้ช่วยจาร์วิสสั่งงาน",
             "รับชมคลิป", "วีดีโอนี้", "ช่องยูทูป", "youtube", "บรรยายไทย"
         ]
         for b in boilerplate_substrings:
-            if b in norm:
+            norm_b = re.sub(r'[\s\W_]+', '', b.lower())
+            if norm_b and norm_b in norm:
                 return True
 
         # Isolated single-token hallucinations on low audio / mic noise
         isolated_tokens = [
             "ที่ผม", "พิสดิ์", "ขอบคุณครับ", "ขอบคุณค่ะ", "อืม", "อือ", "อ้า", 
-            "สวัสดี", "สวัสดีครับ", "สวัสดีค่ะ", "โอเค", "อ่า", "ฮัลโหล"
+            "สวัสดี", "สวัสดีครับ", "สวัสดีค่ะ", "สวัสดีทุกคน", "โอเค", "อ่า", "ฮัลโหล"
         ]
-        if norm in isolated_tokens:
+        norm_isolated = {re.sub(r'[\s\W_]+', '', tok.lower()) for tok in isolated_tokens}
+        if norm in norm_isolated:
             return True
 
         return False

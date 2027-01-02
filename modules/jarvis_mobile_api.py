@@ -204,14 +204,19 @@ def _is_self_echo(user_text: str) -> bool:
         "ขอบคุณสำหรับการรับชม",
         "ขอบคุณที่รับชม",
         "ขอบคุณที่ติดตาม",
+        "ขอบคุณที่ดู",
+        "ขอบพระคุณที่รับชม",
         "อย่าลืมกดติดตาม",
+        "สวัสดีทุกคน",
+        "ยินดีต้อนรับ",
         "thankyouforwatching",
         "thanksforwatching",
         "subtitlesby",
         "subscribe",
     ]
     for h in hallucinations:
-        if h in norm_user:
+        norm_h = re.sub(r'[\s\W_]+', '', h.lower())
+        if norm_h and norm_h in norm_user:
             return True
 
     # 2. ข้อความทักทายหรือตอบรับมาตรฐานของระบบ
@@ -275,31 +280,95 @@ def _transcribe_audio(audio_path: str) -> str:
         return ""
 
 # ---------------------------------------------------------------------------
-# Helper: Edge-TTS Audio Generator
+# Helper: Gemini Native TTS (Iapetus + movie_warm DSP) with Edge-TTS Fallback
 # ---------------------------------------------------------------------------
+_MOBILE_TTS_ENGINE = None
+_LAST_AUDIO_DURATIONS: Dict[str, float] = {}
+
+
+def _get_mobile_tts_engine():
+    global _MOBILE_TTS_ENGINE
+    if _MOBILE_TTS_ENGINE is None:
+        from local_engine import TTSModule
+        _MOBILE_TTS_ENGINE = TTSModule()
+    return _MOBILE_TTS_ENGINE
+
+
+def _wav_duration_seconds(wav_bytes: bytes) -> Optional[float]:
+    try:
+        import io
+        import wave
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            rate = float(wf.getframerate() or 0)
+            if rate > 0:
+                return round(wf.getnframes() / rate, 2)
+    except Exception:
+        pass
+    return None
+
+
+def _get_audio_duration(audio_url: Optional[str], fallback_text: str) -> float:
+    if audio_url:
+        fn = os.path.basename(audio_url)
+        dur = _LAST_AUDIO_DURATIONS.get(fn)
+        if dur and dur > 0:
+            return dur
+    return _estimate_tts_duration(fallback_text)
+
+
 def _generate_tts_audio(text: str) -> Optional[str]:
     """
-    สร้างไฟล์ .mp3 จากข้อความด้วย Edge-TTS (th-TH-NiwatNeural)
-    และคืนค่าเป็น URL path เช่น /api/mobile/audio/tts_xxxx.mp3
+    สังเคราะห์เสียงตอบกลับสำหรับแอปมือถือ:
+      1) Primary: Gemini Native TTS (Iapetus + movie_warm DSP tone shaper) -> .wav
+      2) Fallback: Edge-TTS (th-TH-NiwatNeural) -> .mp3 หาก Gemini TTS ไม่พร้อมใช้งาน
     """
     if not text:
         return None
+    clean_text = text.replace("*", "").replace("#", "").replace("`", "").strip()
+    if len(clean_text) > 400:
+        clean_text = clean_text[:397] + "..."
+
+    # 1. Primary: Gemini Native TTS (Iapetus + movie_warm)
+    try:
+        engine = _get_mobile_tts_engine()
+        engine._is_generating = True
+        try:
+            wav_bytes = engine._synthesize_gemini_wav_bytes(clean_text, timeout=12.0)
+        finally:
+            engine._is_generating = False
+
+        if wav_bytes and len(wav_bytes) > 44:
+            filename = f"tts_{uuid.uuid4().hex[:8]}.wav"
+            filepath = os.path.join(MOBILE_CACHE_DIR, filename)
+            with open(filepath, "wb") as f:
+                f.write(wav_bytes)
+            dur = _wav_duration_seconds(wav_bytes)
+            if dur:
+                if len(_LAST_AUDIO_DURATIONS) > 64:
+                    _LAST_AUDIO_DURATIONS.clear()
+                _LAST_AUDIO_DURATIONS[filename] = dur
+            logger.info(
+                f"[MOBILE TTS] Gemini Native ({engine.gemini_voice}) -> {filename} "
+                f"({len(wav_bytes)} bytes, {dur or '?'}s)"
+            )
+            return f"/api/mobile/audio/{filename}"
+    except Exception as g_exc:
+        logger.warning(f"[MOBILE TTS] Gemini Native TTS unavailable, falling back to Edge-TTS: {g_exc}")
+
+    # 2. Fallback: Edge-TTS (th-TH-NiwatNeural)
     try:
         # pyrefly: ignore [missing-import]
         import edge_tts
-        clean_text = text.replace("*", "").replace("#", "").replace("`", "").strip()
-        if len(clean_text) > 400:
-            clean_text = clean_text[:397] + "..."
-            
         filename = f"tts_{uuid.uuid4().hex[:8]}.mp3"
         filepath = os.path.join(MOBILE_CACHE_DIR, filename)
-        
+
         async def _save():
             comm = edge_tts.Communicate(clean_text, "th-TH-NiwatNeural", rate="+0%")
             await comm.save(filepath)
-            
+
         asyncio.run(_save())
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
+            logger.info(f"[MOBILE TTS] Fallback Edge-TTS -> {filename}")
             return f"/api/mobile/audio/{filename}"
     except Exception as e:
         logger.error(f"TTS generation error: {e}")
@@ -335,8 +404,9 @@ def trigger_call_to_boss(reason: str, message: str = "") -> dict:
 # ---------------------------------------------------------------------------
 @mobile_bp.route("/api/mobile/audio/<filename>", methods=["GET"])
 def get_mobile_audio(filename):
-    """สตรีมไฟล์เสียง mp3 ไปยังมือถือ"""
-    return send_from_directory(MOBILE_CACHE_DIR, filename, mimetype="audio/mpeg")
+    """สตรีมไฟล์เสียง .wav (Gemini Native TTS) หรือ .mp3 (Edge-TTS fallback) ไปยังมือถือ"""
+    mime = "audio/wav" if str(filename).lower().endswith(".wav") else "audio/mpeg"
+    return send_from_directory(MOBILE_CACHE_DIR, filename, mimetype=mime)
 
 # ---------------------------------------------------------------------------
 # Telephony Endpoints
@@ -469,7 +539,7 @@ def api_call_turn():
         farewell = "รับทราบครับเจ้านาย ขอให้มีความสุขกับกิจกรรมครับ แล้วผมจะดูแลระบบที่นี่ให้ครับ"
         _remember_bot_reply(farewell)
         audio_url = _generate_tts_audio(farewell)
-        duration = _estimate_tts_duration(farewell)
+        duration = _get_audio_duration(audio_url, farewell)
         CALL_STATE["status"] = "ended"
         return jsonify({
             "status": "success",
@@ -514,7 +584,7 @@ def api_call_turn():
         _append_chat_message(voice_thread_id, "assistant", reply)
         _remember_bot_reply(reply)
         audio_url = _generate_tts_audio(reply)
-        duration = _estimate_tts_duration(reply)
+        duration = _get_audio_duration(audio_url, reply)
 
         return jsonify({
             "status": "success",
@@ -552,15 +622,32 @@ _ROBOTIC_CLOSING_PATTERNS = [
 
 _NATURAL_STYLE_DIRECTIVE = (
     "[โหมดสนทนาธรรมชาติ: ตอบเป็นภาษาไทยเท่านั้น (ยกเว้นชื่อรุ่นหรือศัพท์เทคนิคภาษาอังกฤษ) ห้ามตอบเป็นภาษาจีน "
-    "ตอบแบบ J.A.R.V.I.S. ที่คุยคล่อง สุขุม มีไหวพริบ กระชับ ตรงประเด็น "
-    "ห้ามใช้ประโยคปิดท้ายซ้ำซากอย่าง 'หากต้องการเพิ่มเติมแจ้งได้เลย' หรือ 'ยินดีช่วยเหลือ' "
-    "คุยต่อเนื่องเป็นธรรมชาติ ถ้ามีคำถามต่อยอดที่ช่วยได้จริงให้ถามสั้นๆ แค่ 1 ข้อ]"
+    "คุณคือ J.A.R.V.I.S. ผู้ช่วยส่วนตัวที่รันอยู่บนคอมพิวเตอร์ที่บ้านของเจ้านาย (ซาเนียร์) ไม่ใช่ร้านซ่อมคอมหรือฝ่ายบริการลูกค้า "
+    "หากเจ้านายพูดว่า 'ฝากคอม/ดูแลคอม/ฝากเครื่อง' หมายถึงให้เฝ้าระวังระบบที่บ้านขณะเจ้านายไม่อยู่ (ห้ามถามเรื่องส่งคืนเครื่อง) "
+    "ตอบแบบ J.A.R.V.I.S. ที่คุยคล่อง สุขุม มีไหวพริบ กระชับ เรียก 'ท่าน' หรือ 'เจ้านาย' ลงท้าย 'ครับ/ครับท่าน' "
+    "ห้ามเดาตัวเลข CPU/RAM เอง และให้พูดตัวเลข CPU/RAM เฉพาะเมื่อเจ้านายถามเรื่องสถานะเครื่องหรือฝากดูแลคอมเท่านั้น (ถ้าแค่เรียกชื่อหรือทักทาย ห้ามรายงาน CPU/RAM เอง) "
+    "ห้ามใช้ประโยคปิดท้ายซ้ำซากอย่าง 'หากต้องการเพิ่มเติมแจ้งได้เลย' หรือ 'ยินดีช่วยเหลือ']"
 )
 
 _VOICE_STYLE_DIRECTIVE = (
     "[โหมดคุยเสียงสด: ตอบเป็นภาษาไทยเท่านั้น ห้ามตอบเป็นภาษาจีน ตอบสั้น 1-2 ประโยคแบบคนคุยโทรศัพท์จริง "
-    "ภาษาพูดลื่นๆ ห้ามใช้ Markdown ** bullet หรืออีโมจิ ห้ามพูดชื่อเครื่องมือ และห้ามใช้ประโยคปิดท้ายซ้ำซาก]"
+    "คุณคือ J.A.R.V.I.S. บนคอมพิวเตอร์ที่บ้านของเจ้านาย ไม่ใช่ร้านซ่อม "
+    "หากเจ้านายแค่เรียกชื่อเช่น 'จาร์วิส' หรือทักทาย ให้ขานรับสั้นๆ เช่น 'ครับท่าน มีอะไรให้ผมช่วยครับ' ห้ามรายงาน CPU/RAM เองเด็ดขาด "
+    "พูดตัวเลข CPU/RAM จากค่าจริงด้านล่างเฉพาะเมื่อเจ้านายถามเรื่องสถานะเครื่อง/คอมเท่านั้น ห้ามเดาตัวเลขเอง "
+    "เรียก 'ท่าน/เจ้านาย' ลงท้าย 'ครับ/ครับท่าน' ภาษาพูดลื่นๆ ห้ามใช้ Markdown ** bullet อีโมจิ หรือประโยคปิดท้ายซ้ำซาก]"
 )
+
+
+def _live_host_snapshot() -> str:
+    """Return concise real CPU/RAM snapshot so the LLM never hallucinates 100% CPU."""
+    try:
+        import psutil
+        cpu = psutil.cpu_percent(interval=0.08)
+        vm = psutil.virtual_memory()
+        free_gb = vm.available / (1024 ** 3)
+        return f"[สถานะเครื่องจริงอ้างอิง (ใช้เฉพาะตอนถูกถามเรื่องเครื่อง/CPU/RAM เท่านั้น): CPU {cpu:.0f}% | RAM {vm.percent:.0f}% (ว่าง {free_gb:.1f} GB)]"
+    except Exception:
+        return "[สถานะเครื่องจริงตอนนี้: ไม่สามารถอ่านค่า CPU/RAM ได้ในจังหวะนี้ — ห้ามเดาตัวเลขเอง]"
 
 
 def _polish_conversational_reply(text: str, for_voice: bool = False) -> str:
@@ -744,9 +831,10 @@ def _build_thread_context_prompt(
     style directive so J.A.R.V.I.S. remembers everything and talks fluently.
     """
     directive = _VOICE_STYLE_DIRECTIVE if for_voice else _NATURAL_STYLE_DIRECTIVE
+    telemetry_line = _live_host_snapshot()
     history = _get_thread_messages(thread_id, db_path=db_path)
     if not history:
-        return f"{directive}\nข้อความล่าสุดของเจ้านาย: {current_text}"
+        return f"{directive}\n{telemetry_line}\nข้อความล่าสุดของเจ้านาย: {current_text}"
     recent = history[-max_messages:]
     lines: List[str] = []
     total = 0
@@ -764,6 +852,7 @@ def _build_thread_context_prompt(
     context_block = "\n".join(lines)
     return (
         f"{directive}\n"
+        f"{telemetry_line}\n"
         "[บริบทความจำจากแชทนี้ก่อนหน้า — ใช้ตอบต่อเนื่องให้สอดคล้องกับสิ่งที่คุยกันแล้วทั้งหมด]\n"
         f"{context_block}\n"
         "[สิ้นสุดบริบทก่อนหน้า]\n\n"
@@ -1070,7 +1159,7 @@ def mobile_telemetry():
     """ส่งสถานะระบบเมนเฟรม (CPU, RAM, Battery, Active Model, Uptime) ให้มือถือ"""
     try:
         import psutil
-        cpu = psutil.cpu_percent(interval=None)
+        cpu = psutil.cpu_percent(interval=0.08)
         mem = psutil.virtual_memory()
         battery = psutil.sensors_battery()
 
